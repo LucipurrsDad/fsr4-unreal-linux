@@ -20,6 +20,7 @@
 // THE SOFTWARE.
 
 #include "FFXFSRViewExtension.h"
+#include "LogFFXFSR.h"
 #include "FFXFSRTemporalUpscaler.h"
 #include "FFXFSRTemporalUpscalerProxy.h"
 #include "FFXFSRTemporalUpscaling.h"
@@ -90,28 +91,12 @@ FFXFSRViewExtension::FFXFSRViewExtension(const FAutoRegister& AutoRegister) : FS
 
 	bFSRSupported = GDynamicRHI && GDynamicRHI->GetInterfaceType() == ERHIInterfaceType::Vulkan;
 
-	PreviousFSRState = CVarEnableFSR.GetValueOnAnyThread();
-	PreviousFSRStateRT = CVarEnableFSR.GetValueOnAnyThread();
-	CurrentFSRStateRT = CVarEnableFSR.GetValueOnAnyThread();
-	SSRExperimentalDenoiser = 0;
 	VertexDeformationOutputsVelocity = CVarVertexDeformationOutputsVelocity ? CVarVertexDeformationOutputsVelocity->GetInt() : 0;
 	VelocityEnableLandscapeGrass = CVarVelocityEnableLandscapeGrass ? CVarVelocityEnableLandscapeGrass->GetInt() : 0;
 	MinAutomaticViewMipBiasMin = CVarMinAutomaticViewMipBiasMin ? CVarMinAutomaticViewMipBiasMin->GetFloat() : 0;
 	MinAutomaticViewMipBiasOffset = CVarMinAutomaticViewMipBiasOffset ? CVarMinAutomaticViewMipBiasOffset->GetFloat() : 0;
 	SeparateTranslucency = CVarSeparateTranslucency ? CVarSeparateTranslucency->GetInt() : 0;
 	SSRExperimentalDenoiser = CVarSSRExperimentalDenoiser ? CVarSSRExperimentalDenoiser->GetInt() : 0;
-
-	if (CVarFSRForceVertexDeformationOutputsVelocity.GetValueOnGameThread())
-	{
-		if (CVarVertexDeformationOutputsVelocity != nullptr)
-		{
-			CVarVertexDeformationOutputsVelocity->Set(1, EConsoleVariableFlags::ECVF_SetByCode);
-		}
-		if (CVarVelocityEnableLandscapeGrass != nullptr)
-		{
-			CVarVelocityEnableLandscapeGrass->Set(1, EConsoleVariableFlags::ECVF_SetByCode);
-		}
-	}
 
 	IFFXFSRTemporalUpscalingModule& FSRModuleInterface = FModuleManager::GetModuleChecked<IFFXFSRTemporalUpscalingModule>(TEXT("FFXFSRTemporalUpscaling"));
 	if (FSRModuleInterface.GetTemporalUpscaler() == nullptr)
@@ -133,67 +118,19 @@ void FFXFSRViewExtension::SetupViewFamily(FSceneViewFamily& InViewFamily)
 		static IConsoleVariable* CVarSeparateTranslucency = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SeparateTranslucency"));
 		static IConsoleVariable* CVarSSRExperimentalDenoiser = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SSR.ExperimentalDenoiser"));
 		IFFXFSRTemporalUpscalingModule& FSRModuleInterface = FModuleManager::GetModuleChecked<IFFXFSRTemporalUpscalingModule>(TEXT("FFXFSRTemporalUpscaling"));
-		check(FSRModuleInterface.GetFSRUpscaler());
-
-		if (CVarEnableFSR.GetValueOnAnyThread() && !FSRModuleInterface.GetFSRUpscaler()->IsApiSupported())
+		FFXFSRTemporalUpscaler* Upscaler = FSRModuleInterface.GetFSRUpscaler();
+		check(Upscaler);
+		if (CVarEnableFSR.GetValueOnGameThread() && !Upscaler->IsApiSupported())
 		{
-			FSRModuleInterface.GetFSRUpscaler()->Initialize();
-
-			if (CVarEnableFSR.GetValueOnAnyThread() && FSRModuleInterface.GetFSRUpscaler()->IsApiSupported())
+			FString Error;
+			if (!Upscaler->Initialize(Error))
 			{
-				// Initialize by default for game, but not the editor unless we intend to use FSR in the viewport by default
-				if (!GIsEditor || CVarEnableFSRInEditor.GetValueOnAnyThread())
-				{
-					// Set this at startup so that it will apply consistently
-					if (CVarFSRAdjustMipBias.GetValueOnGameThread())
-					{
-						if (CVarMinAutomaticViewMipBiasMin != nullptr)
-						{
-							CVarMinAutomaticViewMipBiasMin->Set(float(0.f + log2(1.f / 3.0f) - 1.0f + FLT_EPSILON), EConsoleVariableFlags::ECVF_SetByCode);
-						}
-						if (CVarMinAutomaticViewMipBiasOffset != nullptr)
-						{
-							CVarMinAutomaticViewMipBiasOffset->Set(float(-1.0f + FLT_EPSILON), EConsoleVariableFlags::ECVF_SetByCode);
-						}
-					}
-
-					if (CVarFSRCreateReactiveMask->GetInt())
-					{
-						if (CVarSeparateTranslucency != nullptr)
-						{
-							CVarSeparateTranslucency->Set(1, EConsoleVariableFlags::ECVF_SetByCode);
-						}
-
-						if (CVarSSRExperimentalDenoiser != nullptr)
-						{
-							CVarFSRUseExperimentalSSRDenoiser->Set(SSRExperimentalDenoiser, EConsoleVariableFlags::ECVF_SetByCode);
-							CVarSSRExperimentalDenoiser->Set(1, EConsoleVariableFlags::ECVF_SetByCode);
-						}
-					}
-				}
-				else
-				{
-					// Pretend it is disabled so that when the Editor does enable FSR the state change is picked up properly.
-					PreviousFSRState = false;
-					PreviousFSRStateRT = false;
-					CurrentFSRStateRT = false;
-				}
-			}
-			else
-			{
-				// Disable FSR as it could not be initialised, this avoids errors if it is enabled later.
-				PreviousFSRState = false;
-				PreviousFSRStateRT = false;
-				CurrentFSRStateRT = false;
-#if UE_VERSION_AT_LEAST(5, 0, 0)
-				CVarEnableFSR->Set(0, EConsoleVariableFlags::ECVF_SetByGameOverride);
-#else
-				CVarEnableFSR->Set(0, EConsoleVariableFlags::ECVF_SetByCode);
-#endif
+				UE_LOG(LogFSR, Error, TEXT("FSR 4.1.2 enable rejected; r.FidelityFX.FSR.Enabled remains 0. %s"), *Error);
+				CVarEnableFSR->SetWithCurrentPriority(0);
 			}
 		}
 
-		int32 EnableFSR = CVarEnableFSR.GetValueOnAnyThread();
+		const bool EnableFSR = Upscaler->IsApiSupported() && CVarEnableFSR.GetValueOnGameThread() != 0;
 
 		if (EnableFSR)
 		{
@@ -346,7 +283,7 @@ void FFXFSRViewExtension::BeginRenderViewFamily(FSceneViewFamily& InViewFamily)
 		IsTemporalUpscalingRequested &= Upscaler->IsEnabledInEditor();
 #endif
 
-		if (IsTemporalUpscalingRequested && CVarEnableFSR.GetValueOnAnyThread() && (InViewFamily.GetTemporalUpscalerInterface() == nullptr))
+		if (IsTemporalUpscalingRequested && Upscaler->IsApiSupported() && CVarEnableFSR.GetValueOnGameThread() && (InViewFamily.GetTemporalUpscalerInterface() == nullptr))
 		{
 			if (!WITH_EDITOR || (CVarEnableFSRInEditor.GetValueOnGameThread() == 1) || bIsGameView)
 			{
@@ -357,38 +294,6 @@ void FFXFSRViewExtension::BeginRenderViewFamily(FSceneViewFamily& InViewFamily)
 				InViewFamily.SetTemporalUpscalerInterface(Upscaler);
 #endif
 			}
-		}
-	}
-}
-
-#if UE_VERSION_AT_LEAST(5, 0, 0)
-void FFXFSRViewExtension::PreRenderViewFamily_RenderThread(FRenderGraphType& GraphBuilder, FSceneViewFamily& InViewFamily)
-#else
-void FFXFSRViewExtension::PreRenderViewFamily_RenderThread(FRHICommandListImmediate& RHICmdList, FSceneViewFamily& InViewFamily)
-#endif
-{
-	if (InViewFamily.GetFeatureLevel() > ERHIFeatureLevel::SM5 || (bFSRSupported && InViewFamily.GetFeatureLevel() == ERHIFeatureLevel::SM5))
-	{
-		// When the FSR plugin is enabled/disabled dispose of any previous history as it will be invalid if it comes from another upscaler
-		CurrentFSRStateRT = CVarEnableFSR.GetValueOnRenderThread();
-		if (PreviousFSRStateRT != CurrentFSRStateRT)
-		{
-			// This also requires updating our tracking of the FSR state
-			PreviousFSRStateRT = CurrentFSRStateRT;
-#if UE_VERSION_OLDER_THAN(5, 3, 0)
-			for (auto* SceneView : InViewFamily.Views)
-			{
-				if (SceneView->bIsViewInfo)
-				{
-					FViewInfo* View = (FViewInfo*)SceneView;
-					View->PrevViewInfo.CustomTemporalAAHistory.SafeRelease();
-					if (!View->bStatePrevViewInfoIsReadOnly && View->ViewState)
-					{
-						View->ViewState->PrevFrameViewInfo.CustomTemporalAAHistory.SafeRelease();
-					}
-				}
-			}
-#endif
 		}
 	}
 }

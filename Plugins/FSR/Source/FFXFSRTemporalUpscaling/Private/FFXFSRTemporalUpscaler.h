@@ -49,11 +49,6 @@ using FFXFSRView = FViewInfo;
 #define ENGINE_HAS_DENOISE_INDIRECT 0
 #endif
 
-namespace FFXFSRStrings
-{
-	static constexpr auto D3D12 = TEXT("D3D12");
-}
-
 struct FPostProcessingInputs;
 
 #if UE_VERSION_OLDER_THAN(5, 0, 0)
@@ -74,25 +69,17 @@ public:
 	FFXFSRTemporalUpscaler();
 	virtual ~FFXFSRTemporalUpscaler();
 
-	void Initialize() const;
+	bool Initialize(FString& OutError);
 
 	const TCHAR* GetDebugName() const override;
 
 	void ReleaseState(FSRStateRef State);
 
-	static class IFFXSharedBackend* GetApiAccessor(EFFXBackendAPI& Api);
 	static float GetResolutionFraction(uint32 Mode);
 
 #if DO_CHECK || DO_GUARD_SLOW || DO_ENSURE
 	static void OnFSRMessage(uint32 type, const wchar_t* message);
 #endif // DO_CHECK || DO_GUARD_SLOW || DO_ENSURE
-
-	static void SaveScreenPercentage();
-	static void UpdateScreenPercentage();
-	static void RestoreScreenPercentage();
-
-	static void OnChangeFFXFSREnabled(IConsoleVariable* Var);
-	static void OnChangeFFXFSRQualityMode(IConsoleVariable* Var);
 
 	class FRDGBuilder* GetGraphBuilder();
 
@@ -247,10 +234,16 @@ public:
 
 	inline bool IsApiSupported() const
 	{
-		return Api != EFFXBackendAPI::Unknown && Api != EFFXBackendAPI::Unsupported;
+		return ApiAccessor != nullptr;
 	}
 
 private:
+	void SaveScreenPercentage();
+	void UpdateScreenPercentage();
+	void RestoreScreenPercentage();
+	void OnChangeFFXFSREnabled(IConsoleVariable* Var);
+	void OnChangeFFXFSRQualityMode(IConsoleVariable* Var);
+
 	void ImmediateCleanup() const;
 	void DeferredCleanup() const;
 	bool QueryCurrentlyUsedResources(IFFXSharedBackend* ApiAccesor, ffxContext* context) const;
@@ -263,11 +256,10 @@ private:
 	inline bool ShouldCreateUpscalingMasks() const { return IsReactiveMaskUsedByCurrentUpscaler() || IsCompositeMaskUsedByCurrentUpscaler(); }
 
 	mutable FPostProcessingInputs PostInputs;
-	FDynamicResolutionStateInfos DynamicResolutionStateInfos;
+	bool bDynamicResolutionEnabled = false; // Render thread
 	mutable FCriticalSection Mutex;
 	mutable TSet<FSRStateRef> AvailableStates;
-	mutable EFFXBackendAPI Api;
-	mutable class IFFXSharedBackend* ApiAccessor;
+	class IFFXSharedBackend* ApiAccessor;
 	mutable class FRDGBuilder* CurrentGraphBuilder;
 	mutable const IScreenSpaceDenoiser* WrappedDenoiser;
 	mutable FRDGTextureRef ReflectionTexture;
@@ -280,10 +272,12 @@ private:
 	mutable FRDGTextureMSAA PreAlpha;
 	mutable uint64 CurrentUsedResources;
 #if WITH_EDITOR
-	bool bEnabledInEditor;
+	TAtomic<bool> bEnabledInEditor{true};
 #endif
-	static float SavedScreenPercentage;
-	static EConsoleVariableFlags SavedScreenPercentageSetByFlags;
+	bool bScreenPercentageOverridden = false;
+	float SavedScreenPercentage = 0.0f;
+	EConsoleVariableFlags SavedScreenPercentageSetByFlags = ECVF_SetByConstructor;
+	uint64 HistoryGeneration = 0; // Render thread
 #if UE_VERSION_AT_LEAST(5, 2, 0)
 	mutable TRefCountPtr<IPooledRenderTarget> ReactiveExtractedTexture;
 	mutable TRefCountPtr<IPooledRenderTarget> CompositeExtractedTexture;

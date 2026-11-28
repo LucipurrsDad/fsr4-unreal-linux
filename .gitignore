@@ -3,6 +3,14 @@
 /Intermediate/
 /Saved/
 /build/
+/artifacts/
+/fsr-gjtbub/
 /Build/Linux/FileOpenOrder/
-/Plugins/*/Binaries/
+/Plugins/*/Binaries/*
+!/Plugins/FSR/Binaries/ThirdParty/
+/Plugins/FSR/Binaries/ThirdParty/*
+!/Plugins/FSR/Binaries/ThirdParty/Linux/
+/Plugins/FSR/Binaries/ThirdParty/Linux/*
+!/Plugins/FSR/Binaries/ThirdParty/Linux/amd_fidelityfx_loader_vk.dll
+!/Plugins/FSR/Binaries/ThirdParty/Linux/amd_fidelityfx_upscaler_vk.dll
 /Plugins/*/Intermediate/

@@ -2,7 +2,7 @@
 
 ```text
 fsr4-unreal-linux/
-├── .gitignore                         Generated binaries, Unreal cache and build exclusions
+├── .gitignore                         Generated output exclusions and signed SDK binary allowlist
 ├── AUDIT.md                           AMD source, SDK, Vulkan RHI and upstream feasibility audit
 ├── FILETREE.md                        Project tree
 ├── README.md                          Dependencies, build, launch and packaging instructions
@@ -10,19 +10,31 @@ fsr4-unreal-linux/
 ├── Config/
 │   └── DefaultEngine.ini              Vulkan SM6, test map/mode and FSR defaults
 ├── FsrVulkanTest.uproject              Independent test project and plugin selection
+├── fsr-gjtbub/                        Local upload handoff, excluded from the working repo
+│   ├── source/                        Clean GitHub source copy and documentation
+│   └── FSR-4.1.2-UE5.6.1-Linux-x86_64.zip  Installable GitHub Release asset
 ├── Native/
 │   ├── CMakeLists.txt                 Builds the Vulkan feature layer
 │   ├── VkLayer_FFX_fsr4_features.json Vulkan layer registration
 │   ├── ffx-vk-linux-rdna4.patch       FP8 interoperability and standalone test changes
 │   ├── fsr4_features.cpp              Vulkan device feature negotiation and verification
-│   ├── prepare.sh                    Builds pinned native dependencies and stages signed SDK inputs
-│   └── run-with-fsr4.sh               Launches an executable with the layer on its Vulkan chain
+│   ├── prepare.sh                    Checks both SDK DLLs and builds the pinned bridge and layer
+│   ├── package-plugin.sh             Builds, checks, and zips the Linux release asset
+│   └── run-with-fsr4.sh               Compatibility entry point for older launch commands
 ├── Plugins/FSR/
 │   ├── FSR.uplugin                    Linux temporal-only module manifest
+│   ├── README.md                      Install and launch the standalone plugin
 │   ├── LICENSE.txt                    AMD Unreal plugin MIT notice
+│   ├── THIRD-PARTY-NOTICES.md          Redistributed components and license exceptions
+│   ├── AMD-SDK-3RDPARTY.md             Unmodified upstream SDK third-party notice
+│   ├── SDK-SHA256SUMS                  Original signed loader and upscaler checksums
 │   ├── ffx-vk-linux.LICENSE           Upstream bridge MIT notice
-│   ├── Config/FilterPlugin.ini       Include notices in a packaged plugin
+│   ├── Binaries/ThirdParty/Linux/
+│   │   ├── amd_fidelityfx_loader_vk.dll    Original signed SDK 2.4 Vulkan loader
+│   │   └── amd_fidelityfx_upscaler_vk.dll  Original signed SDK 2.4 Vulkan upscaler
+│   ├── Config/FilterPlugin.ini       Allowlisted runtime files, notices and launcher for packaged plugin
 │   ├── Resources/Icon128.png          AMD plugin icon
+│   ├── Tools/run-with-fsr4.sh          Compatibility entry point for older launch commands
 │   ├── Shaders/Private/
 │   │   ├── PostProcessFFX_FSRConvertVelocity.usf     Converts UE motion and copies reverse-Z depth
 │   │   ├── PostProcessFFX_FSRCopyExposure.usf        Copies UE eye adaptation to a scalar texture

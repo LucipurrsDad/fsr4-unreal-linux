@@ -40,20 +40,6 @@ enum EPixelFormat;
 enum class ERHIAccess : uint32;
 #endif
 typedef struct FfxCreateResourceDescription FfxCreateResourceDescription;
-typedef struct ffxConfigureDescFrameGeneration ffxConfigureDescFrameGeneration;
-typedef struct ffxConfigureDescFrameGenerationRegisterDistortionFieldResource ffxConfigureDescFrameGenerationRegisterDistortionFieldResource;
-
-namespace FFXStrings
-{
-	static constexpr auto D3D12 = TEXT("D3D12");
-}
-
-enum class EFFXBackendAPI : uint8
-{
-	Vulkan,
-	Unsupported,
-	Unknown
-};
 
 struct FFXSharedAllocCallbacks
 {
@@ -88,8 +74,7 @@ public:
 	virtual ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* desc) = 0;
 	virtual ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* desc, const FGPUFenceRHIRef& CompletionFence) = 0;
 
-	virtual void Init() = 0;
-	virtual EFFXBackendAPI GetAPI() const = 0;
+	virtual bool Init(FString& OutError) = 0;
 	virtual FfxApiResource GetNativeResource(FRHITexture* Texture, FfxApiResourceState State) = 0;
 	virtual FfxCommandList GetNativeCommandBuffer(FRHICommandListImmediate& RHICmdList, FRHITexture* Texture) = 0;
 	virtual void Flush(FRHITexture* Tex, FRHICommandListImmediate& RHICmdList) = 0;

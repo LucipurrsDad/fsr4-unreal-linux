@@ -1,8 +1,25 @@
 # Session — 2026-11-28
 
+## Normal launch and runtime toggling
+
+- Both Scorched Mars crash reports stopped in `FFXVulkanBackend::Init()` at the fatal FP8 feature check, called by `FFXFSRTemporalUpscaler::Initialize()` and `FFXFSRViewExtension::SetupViewFamily()`. One draw was in PIE and the other was in the editor viewport. The failing sessions launched without the Vulkan layer, and the PIE crash still occurred with `r.FidelityFX.FI.Enabled=0`. No FSR context had been created.
+- The installed plugin now makes the bundled implicit layer discoverable in its `PostConfigInit` module. It gates activation on the current Unreal project and restores the process environment after engine initialization. No external layer installation or UE source changes are needed. A `vkcube` run outside Unreal did not discover the layer; when deliberately given the discovery environment, it loaded the layer but received unchanged device settings.
+- Missing or inactive layer/FP8 support rejects the request in the Output Log, restores `r.FidelityFX.FSR.Enabled=0`, and creates no FSR context. The exact-provider checks remain in place. Removed Linux frame-generation and D3D12 settings, CVars, and stale configuration import.
+- The enable callback now preserves the pre-FSR screen percentage across repeated assignments. A disable invalidates history in render-command order; contexts stay alive until their GPU fences complete. Reactivation resets history even if off and on are issued before the next draw.
+- Rebuilt Scorched Mars, the release ZIP, and the packaged test game. A desktop-launched Scorched Mars editor and a Rider-launched editor passed viewport and PIE toggle tests with Fab disabled for the tests. The regular Rider configuration enabled FP8 but hit a separate startup crash in `FFabBrowser::OpenTab` → `CefInitialize`, confirmed from the core. The direct packaged ELF drew successfully with provider `f5a5ca1e01001002`; it also exited normally after FSR explicitly rejected a missing manifest. Separate automated editor quits can still hit the baseline Slate/ICU shutdown fault after all FSR contexts have been destroyed.
+
+## Public distribution and local install
+
+- Updated the GitHub README with a short install guide, the tested hardware and software, and direct links to AMD's and the bridge's licenses. The README describes the project as an unofficial community port.
+- Prepared `fsr-gjtbub/source/` as a clean GitHub source copy and placed the prebuilt plugin ZIP beside it for a GitHub Release.
+- Verified all three signed Vulkan DLLs against AMD's tagged v2.4.0 license and checked the separate MIT license from the official `FSR-560` Unreal download. The source distribution and release ZIP include only the required signed loader and upscaler. Both match AMD's original files byte-for-byte.
+- Added the official SDK license and upstream third-party notice, the bridge notice, and a SHA-256 manifest to the plugin. Added an allowlist for runtime packaging. `Native/prepare.sh` now works with the in-tree DLLs; all three upstream bridge tests and the validated standalone readback passed.
+- Release asset: `artifacts/FSR-4.1.2-UE5.6.1-Linux-x86_64.zip`. Verified the ZIP's contents and original DLL bytes; the cooked test game also rendered and exited cleanly using the newly staged launcher and notices. The prebuilt bridge is linked against CachyOS system libraries; other distributions may need a local native-runtime build.
+- UnrealBuildTool rejected an entire repository copy under `Engine/Plugins` because `Build` and `build` collide under its case-insensitive directory enumeration. Generated outputs now go to `artifacts/`. Moved the misplaced copy intact to `~/projects/fsr4-unreal-linux-engine-copy` and installed only the packaged `FSR` folder in Scorched Mars.
+
 ## Build stage
 
-Working **FSR 4.1.2 FP8 temporal upscaling** on UE 5.6.1 Linux x86-64. Verified on Radeon RX 9070 XT / GFX1201 (RDNA 4), Mesa RADV 26.3.1, Vulkan 1.4.363. The UE application uses Vulkan 1.3 SM6. The vendor provider ID was `f5a5ca1e01001002` in the standalone test, UE `-game`, PIE, and the cooked Linux game. No changes to Scorched Mars, the original downloads or the engine source.
+Working **FSR 4.1.2 FP8 temporal upscaling** on UE 5.6.1 Linux x86-64. Verified on Radeon RX 9070 XT / GFX1201 (RDNA 4), Mesa RADV 26.3.1, Vulkan 1.4.363. The UE application uses Vulkan 1.3 SM6. The vendor provider ID was `f5a5ca1e01001002` in the standalone test, UE `-game`, PIE, and the cooked Linux game. The original downloads and installed engine source were kept intact.
 
 ## Done
 
@@ -15,13 +32,13 @@ Working **FSR 4.1.2 FP8 temporal upscaling** on UE 5.6.1 Linux x86-64. Verified 
 
 - Standalone: all three upstream CTest suites passed. Vulkan readback (128×72 → 256×144) passed on graphics and compute queues with zero validation errors. Outputs were byte-identical between queues. The three-frame accumulated output differed from a reset with the same input; gradient MAE was **0.002071** accumulated and **0.001726** reset. Warm dispatches were about **0.08–0.10 ms** by Vulkan timestamps. The upstream `ffxasync` workload reported **0.87 ms** at 1080p and **2.62 ms** at 4K in Quality mode (its own throughput metric).
 - Unreal `-game`: 854×481 → 1280×720 Quality was **0.33 ms** for the FSR dispatch by GPU timestamps. In a single matched 720p scene run per mode, median GPU frame time over 65 warm CSV samples was **1.86 ms FSR Quality**, **2.16 ms TSR at 66.667%**, **2.62 ms native resolution with TSR AA at 100%**. The screenshots preserve the scene composition and thin geometry. The particles are stochastic; this is a visual check, not pixel-exact comparison or a general performance ranking.
-- A 118-frame 960×540 capture with motion blur disabled shows the moving cube occluding the background detail, particles crossing the translucent sphere, and camera motion (`build/evidence/fsr4-motion.mp4`). A six-frame contact sheet was inspected for obvious trails or corrupted output.
+- A 118-frame 960×540 capture with motion blur disabled shows the moving cube occluding the background detail, particles crossing the translucent sphere, and camera motion (`artifacts/evidence/fsr4-motion.mp4`). A six-frame contact sheet was inspected for obvious trails or corrupted output.
 - PIE: two offscreen sessions selected FSR 4.1.2, rendered and reset their contexts. The editor crashed during offscreen exit; the control with the FSR plugin disabled reproduced an exit failure in Slate/ICU. The standalone `-game` and packaged sessions exited successfully.
 - Validation: fixed the FP8 feature/translation errors and enabled Vulkan memory-model device scope. The UE offscreen tests still reported stock descriptor, screenshot-backbuffer and device-shutdown errors that also occurred with FSR disabled. Clean standalone validation does not imply a warning-free engine run.
-- The captures use UE's linear HDR scene color and reverse-Z depth, and show a tone-mapped PNG. HDR display output was not verified; the local Linux Vulkan RHI does not set `GRHISupportsHDROutput`. Long-sequence ghosting and motion-vector quality, additional GPUs/drivers, and public-release dependency packaging remain to be verified.
+- The captures use UE's linear HDR scene color and reverse-Z depth, and show a tone-mapped PNG. HDR display output was not verified; the local Linux Vulkan RHI does not set `GRHISupportsHDROutput`. Long-sequence ghosting and motion-vector quality and additional GPUs/drivers remain to be verified.
 
-Local results are in `build/evidence/`; the cooked test is `build/package/Linux/FsrVulkanTest.sh` and the independently packaged plugin is in `build/plugin/`. Launch instructions are in [README.md](README.md). An early development startup crash invoked this UE installation's configured crash reporter; subsequent crash-prone tests disabled unattended reporting or used a debugger.
+Local results are in `artifacts/evidence/`; the cooked test is `artifacts/package/Linux/FsrVulkanTest.sh`. Launch instructions are in [README.md](README.md). An early development startup crash invoked this UE installation's configured crash reporter; subsequent crash-prone tests disabled unattended reporting or used a debugger.
 
 ## Next
 
-Run longer visual sequences for disocclusion, ghosting, rapid exposure changes and viewport workflows. Confirm shipping/release deployment and notices on a clean Linux machine before distributing the plugin or connecting it to Scorched Mars. Frame generation remains a separate milestone.
+Run longer visual sequences for disocclusion, ghosting, rapid exposure changes and viewport workflows. Verify the release on other Linux distributions and GPUs. Frame generation remains a separate milestone.

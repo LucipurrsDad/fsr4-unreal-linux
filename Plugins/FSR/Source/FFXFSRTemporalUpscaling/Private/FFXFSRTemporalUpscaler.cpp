@@ -78,8 +78,6 @@ static const FfxApiUpscaleQualityMode HighestResolutionQualityMode = FFX_UPSCALE
 //------------------------------------------------------------------------------------------------------
 // To enforce quality modes we have to save the existing screen percentage so we can restore it later.
 //------------------------------------------------------------------------------------------------------
-float FFXFSRTemporalUpscaler::SavedScreenPercentage{ 0.0f };
-EConsoleVariableFlags FFXFSRTemporalUpscaler::SavedScreenPercentageSetByFlags{ ECVF_SetByConstructor };
 
 //------------------------------------------------------------------------------------------------------
 // Unreal shader to convert from the Velocity texture format to the Motion Vectors used by FSR Upscaling.
@@ -790,8 +788,7 @@ struct FFXFSRPass
 // FFXFSRTemporalUpscaler implementation.
 //------------------------------------------------------------------------------------------------------
 FFXFSRTemporalUpscaler::FFXFSRTemporalUpscaler()
-: Api(EFFXBackendAPI::Unknown)
-, ApiAccessor(nullptr)
+: ApiAccessor(nullptr)
 , CurrentGraphBuilder(nullptr)
 , WrappedDenoiser(nullptr)
 , ReflectionTexture(nullptr)
@@ -802,10 +799,6 @@ FFXFSRTemporalUpscaler::FFXFSRTemporalUpscaler()
 	PreAlpha.Target = nullptr;
 	PreAlpha.Resolve = nullptr;
 
-#if WITH_EDITOR
-	bEnabledInEditor = true;
-#endif
-
 	FFXFSRTemporalUpscaler* self = this;
 	FFXSystemInterface::RegisterCustomFXSystem(
 		FFXFSRFXSystem::FXName, 
@@ -814,23 +807,14 @@ FFXFSRTemporalUpscaler::FFXFSRTemporalUpscaler()
 		return new FFXFSRFXSystem(self, InGPUSortManager);
 	}));
 
-	FConsoleVariableDelegate EnabledChangedDelegate = FConsoleVariableDelegate::CreateStatic(&FFXFSRTemporalUpscaler::OnChangeFFXFSREnabled);
-	CVarEnableFSR->SetOnChangedCallback(EnabledChangedDelegate);
-
-	FConsoleVariableDelegate QualityModeChangedDelegate = FConsoleVariableDelegate::CreateStatic(&FFXFSRTemporalUpscaler::OnChangeFFXFSRQualityMode);
-	CVarFSRQualityMode->SetOnChangedCallback(QualityModeChangedDelegate);
-
-	if (CVarEnableFSR->GetBool())
-	{
-		SaveScreenPercentage();
-		UpdateScreenPercentage();
-	}
-
-	GEngine->GetDynamicResolutionCurrentStateInfos(DynamicResolutionStateInfos);
+	CVarEnableFSR->SetOnChangedCallback(FConsoleVariableDelegate::CreateRaw(this, &FFXFSRTemporalUpscaler::OnChangeFFXFSREnabled));
+	CVarFSRQualityMode->SetOnChangedCallback(FConsoleVariableDelegate::CreateRaw(this, &FFXFSRTemporalUpscaler::OnChangeFFXFSRQualityMode));
 }
 
 FFXFSRTemporalUpscaler::~FFXFSRTemporalUpscaler()
 {
+	CVarEnableFSR->SetOnChangedCallback({});
+	CVarFSRQualityMode->SetOnChangedCallback({});
 	ImmediateCleanup();
 	FFXSystemInterface::UnregisterCustomFXSystem(FFXFSRFXSystem::FXName);
 }
@@ -915,20 +899,6 @@ bool FFXFSRTemporalUpscaler::QueryCurrentlyUsedResources(IFFXSharedBackend* ApiA
 		return false;
 }
 
-IFFXSharedBackend* FFXFSRTemporalUpscaler::GetApiAccessor(EFFXBackendAPI& Api)
-{
-	IFFXSharedBackend* ApiAccessor = nullptr;
-	
-	if (GDynamicRHI && GDynamicRHI->GetInterfaceType() == ERHIInterfaceType::Vulkan)
-	{
-		auto& Backend = FModuleManager::LoadModuleChecked<IFFXSharedBackendModule>(TEXT("FFXVulkanBackend"));
-		ApiAccessor = Backend.GetBackend();
-		Api = ApiAccessor->GetAPI();
-	}
-
-	return ApiAccessor;
-}
-
 float FFXFSRTemporalUpscaler::GetResolutionFraction(uint32 Mode)
 {
 	float ResolutionFraction = 1.f;
@@ -980,7 +950,13 @@ void FFXFSRTemporalUpscaler::RestoreScreenPercentage()
 
 void FFXFSRTemporalUpscaler::OnChangeFFXFSREnabled(IConsoleVariable* Var)
 {
-	if (CVarEnableFSR.GetValueOnGameThread())
+	const bool bEnabled = Var->GetBool() && IsApiSupported();
+	if (bEnabled == bScreenPercentageOverridden)
+	{
+		return;
+	}
+	bScreenPercentageOverridden = bEnabled;
+	if (bEnabled)
 	{
 		SaveScreenPercentage();
 		UpdateScreenPercentage();
@@ -988,12 +964,18 @@ void FFXFSRTemporalUpscaler::OnChangeFFXFSREnabled(IConsoleVariable* Var)
 	else
 	{
 		RestoreScreenPercentage();
+		// A rapid off/on can occur between rendered views. Invalidate the old
+		// history in render-command order without destroying in-flight contexts.
+		ENQUEUE_RENDER_COMMAND(FFXFSRInvalidateHistory)([this](FRHICommandListImmediate&)
+		{
+			++HistoryGeneration;
+		});
 	}
 }
 
-void FFXFSRTemporalUpscaler::OnChangeFFXFSRQualityMode(IConsoleVariable* Var)
+void FFXFSRTemporalUpscaler::OnChangeFFXFSRQualityMode(IConsoleVariable*)
 {
-	if (CVarEnableFSR.GetValueOnGameThread())
+	if (bScreenPercentageOverridden)
 	{
 		UpdateScreenPercentage();
 	}
@@ -1004,33 +986,33 @@ FRDGBuilder* FFXFSRTemporalUpscaler::GetGraphBuilder()
 	return CurrentGraphBuilder;
 }
 
-void FFXFSRTemporalUpscaler::Initialize() const
+bool FFXFSRTemporalUpscaler::Initialize(FString& OutError)
 {
-	if (Api == EFFXBackendAPI::Unknown)
+	check(IsInGameThread());
+	if (IsApiSupported())
 	{
-		FString RHIName = GDynamicRHI->GetName();
-
-		ApiAccessor = GetApiAccessor(Api);
-		
-		if (!ApiAccessor)
-		{
-			Api = EFFXBackendAPI::Unsupported;
-			UE_LOG(LogFSR, Fatal, TEXT("FSR 4.1.2 requires Vulkan; active RHI is '%s'"), *RHIName);
-		}
-
-		if (IsApiSupported())
-		{
-			ApiAccessor->Init();
-			// Wrap any existing denoiser API as we override this to be able to generate the reactive mask.
-			WrappedDenoiser = GScreenSpaceDenoiser;
-			if (!WrappedDenoiser)
-			{
-				WrappedDenoiser = IScreenSpaceDenoiser::GetDefaultDenoiser();
-			}
-			check(WrappedDenoiser);
-			GScreenSpaceDenoiser = this;
-		}
+		return true;
 	}
+	if (!GDynamicRHI || GDynamicRHI->GetInterfaceType() != ERHIInterfaceType::Vulkan)
+	{
+		OutError = TEXT("Vulkan is required.");
+		return false;
+	}
+	auto& Backend = FModuleManager::LoadModuleChecked<IFFXSharedBackendModule>(TEXT("FFXVulkanBackend"));
+	IFFXSharedBackend* Candidate = Backend.GetBackend();
+	if (!Candidate->Init(OutError))
+	{
+		return false;
+	}
+
+	// The render thread can still be using the stock denoiser and checking
+	// ApiAccessor in the previous view family.
+	FlushRenderingCommands();
+	WrappedDenoiser = GScreenSpaceDenoiser ? GScreenSpaceDenoiser : IScreenSpaceDenoiser::GetDefaultDenoiser();
+	GScreenSpaceDenoiser = this;
+	ApiAccessor = Candidate;
+	OnChangeFFXFSREnabled(CVarEnableFSR.AsVariable());
+	return true;
 }
 
 #if UE_VERSION_AT_LEAST(5, 0, 0)
@@ -1061,8 +1043,6 @@ void FFXFSRTemporalUpscaler::AddPasses(
 	FIntPoint InputExtentsQuantized;
 	FIntPoint OutputExtents = View.GetSecondaryViewRectSize();
 	FIntPoint OutputExtentsQuantized;
-
-	Initialize();
 
 #if UE_VERSION_AT_LEAST(5, 2, 0)
 	bool const bValidEyeAdaptation = View.HasValidEyeAdaptationBuffer();
@@ -1550,7 +1530,7 @@ void FFXFSRTemporalUpscaler::AddPasses(
 				Params.flags = 0;
 				Params.flags |= IsDepthInverted() ? FFX_UPSCALE_ENABLE_DEPTH_INVERTED : 0;
 				Params.flags |= FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_DEPTH_INFINITE;
-				Params.flags |= ((DynamicResolutionStateInfos.Status == EDynamicResolutionStatus::Enabled) || (DynamicResolutionStateInfos.Status == EDynamicResolutionStatus::DebugForceEnabled)) ? FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION : 0;
+				Params.flags |= bDynamicResolutionEnabled ? FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION : 0;
 				Params.maxUpscaleSize.height = OutputExtents.Y;
 				Params.maxUpscaleSize.width = OutputExtents.X;
 				Params.maxRenderSize.height = InputExtents.Y;
@@ -1629,6 +1609,11 @@ void FFXFSRTemporalUpscaler::AddPasses(
 
 			FSRState->LastUsedFrame = GFrameCounterRenderThread;
 			FSRState->ViewID = View.ViewState->UniqueID;
+			if (FSRState->HistoryGeneration != HistoryGeneration)
+			{
+				bHistoryValid = false;
+				FSRState->HistoryGeneration = HistoryGeneration;
+			}
 			if (!(Params.flags & FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION) && FSRState->PreviousRenderSize != InputExtents)
 			{
 				bHistoryValid = false;
@@ -1945,8 +1930,6 @@ void FFXFSRTemporalUpscaler::AddPasses(
 #if UE_VERSION_AT_LEAST(5, 1, 0)
 IFFXFSRTemporalUpscaler* FFXFSRTemporalUpscaler::Fork_GameThread(const class FSceneViewFamily& InViewFamily) const
 {
-	Initialize();
-
 	IFFXFSRTemporalUpscalingModule& FSRModuleInterface = FModuleManager::GetModuleChecked<IFFXFSRTemporalUpscalingModule>(TEXT("FFXFSRTemporalUpscaling"));
 
 	return new FFXFSRTemporalUpscalerProxy(FSRModuleInterface.GetFSRUpscaler());
@@ -2010,7 +1993,10 @@ void FFXFSRTemporalUpscaler::SetSSRShader(FGlobalShaderMap* GlobalMap)
 		}
 
 		if (bShouldBeSwapped != ShaderMapSwapState.bSwapped)
-		{	
+		{
+			// This is a shared engine shader map. Earlier view families must finish
+			// consuming it before we change its permutations in place.
+			FlushRenderingCommands();
 #if WITH_EDITORONLY_DATA
 			const bool WasFrozen = Section->GetFrozenContentSize() > 0u;
 			FShaderMapContent* Content = (FShaderMapContent*)Section->GetMutableContent();
@@ -2148,8 +2134,12 @@ void FFXFSRTemporalUpscaler::ClearTransientFrameResources()
 void FFXFSRTemporalUpscaler::EndOfFrame()
 {
 	ClearTransientFrameResources();
+	if (!CVarEnableFSR.GetValueOnRenderThread())
+	{
+		DeferredCleanup();
+	}
 #if WITH_EDITOR
-	bEnabledInEditor = true;
+	bEnabledInEditor.Store(true);
 #endif
 }
 
@@ -2158,7 +2148,13 @@ void FFXFSRTemporalUpscaler::EndOfFrame()
 //-------------------------------------------------------------------------------------
 void FFXFSRTemporalUpscaler::UpdateDynamicResolutionState()
 {
-	GEngine->GetDynamicResolutionCurrentStateInfos(DynamicResolutionStateInfos);
+	FDynamicResolutionStateInfos State;
+	GEngine->GetDynamicResolutionCurrentStateInfos(State);
+	const bool bEnabled = State.Status == EDynamicResolutionStatus::Enabled || State.Status == EDynamicResolutionStatus::DebugForceEnabled;
+	ENQUEUE_RENDER_COMMAND(FFXFSRUpdateDynamicResolution)([this, bEnabled](FRHICommandListImmediate&)
+	{
+		bDynamicResolutionEnabled = bEnabled;
+	});
 }
 
 //-------------------------------------------------------------------------------------
@@ -2167,12 +2163,12 @@ void FFXFSRTemporalUpscaler::UpdateDynamicResolutionState()
 #if WITH_EDITOR
 bool FFXFSRTemporalUpscaler::IsEnabledInEditor() const
 {
-	return bEnabledInEditor;
+	return bEnabledInEditor.Load();
 }
 
 void FFXFSRTemporalUpscaler::SetEnabledInEditor(bool bEnabled)
 {
-	bEnabledInEditor = bEnabled;
+	bEnabledInEditor.Store(bEnabled);
 }
 #endif
 
@@ -2194,7 +2190,7 @@ IScreenSpaceDenoiser::FReflectionsOutputs FFXFSRTemporalUpscaler::DenoiseReflect
 #if UE_VERSION_OLDER_THAN(5, 4, 0)
 	bRayTracedReflections = FFXFSRShouldRenderRayTracingReflections(View);
 #endif
-	if (bRayTracedReflections || CVarFSRUseExperimentalSSRDenoiser.GetValueOnRenderThread())
+	if (!CVarEnableFSR.GetValueOnRenderThread() || bRayTracedReflections || CVarFSRUseExperimentalSSRDenoiser.GetValueOnRenderThread())
 	{
 		Outputs = WrappedDenoiser->DenoiseReflections(GraphBuilder, View, PreviousViewInfos, SceneTextures, ReflectionInputs, RayTracingConfig);
 	}

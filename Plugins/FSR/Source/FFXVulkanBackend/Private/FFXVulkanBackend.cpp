@@ -1,10 +1,14 @@
 #include "FFXSharedBackend.h"
 #include "FFXFSR.h"
 #include "HAL/PlatformProcess.h"
+#include "HAL/FileManager.h"
 #include "Interfaces/IPluginManager.h"
 #include "IVulkanDynamicRHI.h"
+#include "Misc/App.h"
+#include "Misc/CommandLine.h"
 #include "Misc/CoreDelegates.h"
 #include "Misc/Paths.h"
+#include "Misc/Parse.h"
 #include "Misc/ScopeLock.h"
 #include "RenderingThread.h"
 #include "RHICommandList.h"
@@ -16,19 +20,38 @@ namespace
 {
 constexpr uint64 Fsr412Id = 0xf5a5ca1e01001002;
 
+FString GetRuntimePath()
+{
+	return FPaths::ConvertRelativePathToFull(
+		IPluginManager::Get().FindPlugin(TEXT("FSR"))->GetBaseDir() / TEXT("Binaries/ThirdParty/Linux"));
+}
+
 class FFXVulkanBackend final : public IFFXSharedBackend
 {
 public:
-	void Init() override
+	bool Init(FString& OutError) override
 	{
 		if (Bridge)
 		{
-			return;
+			return true;
 		}
 
 		IVulkanDynamicRHI& RHI = *GetIVulkanDynamicRHI();
-		const FString Path = FPaths::ConvertRelativePathToFull(
-			IPluginManager::Get().FindPlugin(TEXT("FSR"))->GetBaseDir() / TEXT("Binaries/ThirdParty/Linux"));
+		const FString Path = GetRuntimePath();
+
+		void* Layer = FPlatformProcess::GetDllHandle(*(Path / TEXT("libffx_fsr4_features.so")));
+		auto FeaturesEnabled = Layer ? reinterpret_cast<bool (*)(VkDevice)>(
+			FPlatformProcess::GetDllExport(Layer, TEXT("ffxvkFp8Enabled"))) : nullptr;
+		const bool bHasFeatures = FeaturesEnabled && FeaturesEnabled(RHI.RHIGetVkDevice());
+		if (Layer)
+		{
+			FPlatformProcess::FreeDllHandle(Layer);
+		}
+		if (!bHasFeatures)
+		{
+			OutError = FString::Printf(TEXT("FP8 features were not enabled at Vulkan device creation. Check the layer manifest and library in %s, Vulkan loader support, and the GPU feature log."), *Path);
+			return false;
+		}
 
 		Device = {RHI.RHIGetVkDevice(), RHI.RHIGetVkPhysicalDevice(),
 			reinterpret_cast<PFN_vkGetDeviceProcAddr>(RHI.RHIGetVkInstanceProcAddr("vkGetDeviceProcAddr"))};
@@ -53,14 +76,6 @@ public:
 		ResetTimestamps = VulkanProc<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool");
 		WriteTimestamp = VulkanProc<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp");
 
-		void* Layer = FPlatformProcess::GetDllHandle(*(Path / TEXT("libffx_fsr4_features.so")));
-		auto FeaturesEnabled = Layer ? reinterpret_cast<bool (*)(VkDevice)>(
-			FPlatformProcess::GetDllExport(Layer, TEXT("ffxvkFp8Enabled"))) : nullptr;
-		if (!FeaturesEnabled || !FeaturesEnabled(Device.vkDevice))
-		{
-			UE_LOG(LogFSRVulkan, Fatal, TEXT("FSR 4.1.2 FP8 features were not enabled at Vulkan device creation. Launch with VK_LAYER_FFX_fsr4_features; see the layer's device feature log."));
-		}
-		FPlatformProcess::FreeDllHandle(Layer);
 		UE_LOG(LogFSRVulkan, Display, TEXT("Vulkan device has enabled FP8, cooperative matrix conversions and required shader features"));
 
 		Bridge = FPlatformProcess::GetDllHandle(*(Path / TEXT("libffx_vk_linux.so")));
@@ -106,9 +121,8 @@ public:
 		{
 			UE_LOG(LogFSRVulkan, Fatal, TEXT("AMD FSR 4.1.2 (provider f5a5ca1e01001002) was requested but is unavailable"));
 		}
+		return true;
 	}
-
-	EFFXBackendAPI GetAPI() const override { return EFFXBackendAPI::Vulkan; }
 
 	ffxReturnCode_t ffxCreateContext(ffxContext* Context, ffxCreateContextDescHeader* Header) override
 	{
@@ -341,14 +355,59 @@ class FFXVulkanBackendModule final : public IFFXSharedBackendModule
 	void StartupModule() override
 	{
 		FCoreDelegates::OnEnginePreExit.AddRaw(&Backend, &FFXVulkanBackend::Shutdown);
+		if (IsRunningDedicatedServer() || IsRunningCommandlet() ||
+			FParse::Param(FCommandLine::Get(), TEXT("nullrhi")))
+		{
+			return;
+		}
+
+		const FString Runtime = GetRuntimePath();
+		if (!IFileManager::Get().FileExists(*(Runtime / TEXT("VkLayer_FFX_fsr4_features.json"))) ||
+			!IFileManager::Get().FileExists(*(Runtime / TEXT("libffx_fsr4_features.so"))))
+		{
+			UE_LOG(LogFSRVulkan, Error, TEXT("FSR 4.1.2 Vulkan layer manifest or library is missing from %s."), *Runtime);
+			return;
+		}
+
+		// PostConfigInit runs before Vulkan instance/device creation. Use implicit
+		// layer discovery because UE sets VK_LAYER_PATH for its explicit layers.
+		static constexpr TCHAR Override[] = TEXT("VK_IMPLICIT_LAYER_PATH");
+		SearchVariable = FPlatformMisc::GetEnvironmentVariable(Override).IsEmpty()
+			? TEXT("VK_ADD_IMPLICIT_LAYER_PATH") : Override;
+		PreviousSearchPath = FPlatformMisc::GetEnvironmentVariable(SearchVariable);
+		PreviousEnable = FPlatformMisc::GetEnvironmentVariable(TEXT("UE_FSR4_VULKAN_LAYER"));
+		PreviousProject = FPlatformMisc::GetEnvironmentVariable(TEXT("UE_FSR4_VULKAN_LAYER_PROJECT"));
+		const FString SearchPath = PreviousSearchPath.IsEmpty() ? Runtime : Runtime + TEXT(":") + PreviousSearchPath;
+		FPlatformMisc::SetEnvironmentVar(SearchVariable, *SearchPath);
+		FPlatformMisc::SetEnvironmentVar(TEXT("UE_FSR4_VULKAN_LAYER_PROJECT"), FApp::GetProjectName());
+		FPlatformMisc::SetEnvironmentVar(TEXT("UE_FSR4_VULKAN_LAYER"), TEXT("1"));
+		FCoreDelegates::OnPostEngineInit.AddRaw(this, &FFXVulkanBackendModule::RestoreLayerEnvironment);
 	}
 
 	void ShutdownModule() override
 	{
+		FCoreDelegates::OnPostEngineInit.RemoveAll(this);
+		RestoreLayerEnvironment();
 		FCoreDelegates::OnEnginePreExit.RemoveAll(&Backend);
 	}
 
+	void RestoreLayerEnvironment()
+	{
+		if (SearchVariable)
+		{
+			FPlatformMisc::SetEnvironmentVar(SearchVariable, *PreviousSearchPath);
+			FPlatformMisc::SetEnvironmentVar(TEXT("UE_FSR4_VULKAN_LAYER"), *PreviousEnable);
+			FPlatformMisc::SetEnvironmentVar(TEXT("UE_FSR4_VULKAN_LAYER_PROJECT"), *PreviousProject);
+			SearchVariable = nullptr;
+		}
+	}
+
 	IFFXSharedBackend* GetBackend() override { return &Backend; }
+
+	const TCHAR* SearchVariable = nullptr;
+	FString PreviousSearchPath;
+	FString PreviousEnable;
+	FString PreviousProject;
 };
 
 IMPLEMENT_MODULE(FFXVulkanBackendModule, FFXVulkanBackend)

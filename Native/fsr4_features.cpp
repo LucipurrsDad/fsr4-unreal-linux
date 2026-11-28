@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -14,6 +15,7 @@ struct InstanceDispatch {
     PFN_vkGetInstanceProcAddr next;
     PFN_GetPhysicalDeviceProcAddr nextPhysical;
     uint32_t apiVersion;
+    bool fsrProject;
 };
 
 struct DeviceDispatch {
@@ -73,9 +75,14 @@ VkResult VKAPI_CALL createInstance(const VkInstanceCreateInfo* info, const VkAll
     link->u.pLayerInfo = link->u.pLayerInfo->pNext;
     const VkResult result = create(info, allocator, instance);
     if (result == VK_SUCCESS) {
-        const auto apiVersion = info->pApplicationInfo ? info->pApplicationInfo->apiVersion : VK_API_VERSION_1_0;
+        const auto* app = info->pApplicationInfo;
+        const char* project = std::getenv("UE_FSR4_VULKAN_LAYER_PROJECT");
+        const bool fsrProject = project && app && app->pApplicationName && app->pEngineName &&
+            std::strcmp(project, app->pApplicationName) == 0 &&
+            std::strncmp(app->pEngineName, "UnrealEngine", sizeof("UnrealEngine") - 1) == 0;
+        const auto apiVersion = app ? app->apiVersion : VK_API_VERSION_1_0;
         std::lock_guard lock(dispatchMutex);
-        instances.emplace(dispatchKey(*instance), InstanceDispatch{*instance, next, nextPhysical, apiVersion});
+        instances.emplace(dispatchKey(*instance), InstanceDispatch{*instance, next, nextPhysical, apiVersion, fsrProject});
     }
     return result;
 }
@@ -145,6 +152,14 @@ VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical, const VkDeviceCreate
     auto nextDevice = link->u.pLayerInfo->pfnNextGetDeviceProcAddr;
     auto create = reinterpret_cast<PFN_vkCreateDevice>(next(dispatch.instance, "vkCreateDevice"));
     link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+    if (!dispatch.fsrProject) {
+        const VkResult result = create(physical, info, allocator, device);
+        if (result == VK_SUCCESS) {
+            std::lock_guard lock(dispatchMutex);
+            devices.emplace(*device, DeviceDispatch{nextDevice, false});
+        }
+        return result;
+    }
     auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(next(dispatch.instance, "vkGetPhysicalDeviceProperties"));
     VkPhysicalDeviceProperties gpu{};
     properties(physical, &gpu);

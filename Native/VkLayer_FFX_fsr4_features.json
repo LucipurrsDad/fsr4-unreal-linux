@@ -6,6 +6,8 @@
     "library_path": "./libffx_fsr4_features.so",
     "api_version": "1.3.0",
     "implementation_version": "1",
-    "description": "Enable Vulkan device features for the AMD FSR 4.1.2 FP8 upscaler"
+    "description": "Enable Vulkan device features for the Unreal FSR 4.1.2 FP8 upscaler",
+    "enable_environment": { "UE_FSR4_VULKAN_LAYER": "1" },
+    "disable_environment": { "DISABLE_UE_FSR4_VULKAN_LAYER": "1" }
   }
 }

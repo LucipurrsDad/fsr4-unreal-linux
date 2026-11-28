@@ -340,86 +340,6 @@ TAutoConsoleVariable<int32> CVarFSRRequestProvider(
 	ECVF_RenderThreadSafe
 );
 
-//------------------------------------------------------------------------------------------------------
-// Console variables for Frame Interpolation.
-//------------------------------------------------------------------------------------------------------
-TAutoConsoleVariable<int32> CVarEnableFFXFI(
-	TEXT("r.FidelityFX.FI.Enabled"),
-	1,
-	TEXT("Enable FidelityFX Frame Interpolation"),
-	ECVF_RenderThreadSafe);
-
-TAutoConsoleVariable<int32> CVarFFXFICaptureDebugUI(
-	TEXT("r.FidelityFX.FI.CaptureDebugUI"),
-	!UE_BUILD_SHIPPING,
-	TEXT("Force FidelityFX Frame Interpolation to detect and copy any debug UI which only renders on the first invocation of Slate's DrawWindow command."),
-	ECVF_RenderThreadSafe);
-
-TAutoConsoleVariable<int32> CVarFFXFIUpdateGlobalFrameTime(
-	TEXT("r.FidelityFX.FI.UpdateGlobalFrameTime"),
-	0,
-	TEXT("Update the GAverageMS and GAverageFPS engine globals with the frame time & FPS including frame interpolation."),
-	ECVF_RenderThreadSafe);
-
-TAutoConsoleVariable<int32> CVarFFXFIModifySlateDeltaTime(
-	TEXT("r.FidelityFX.FI.ModifySlateDeltaTime"),
-	1,
-	TEXT("Set the FSlateApplication delta time to 0.0 when redrawing the UI for the 'Slate Redraw' UI mode to prevent widgets' NativeTick implementations updating incorrectly, ignored when using 'UI Extraction'."),
-	ECVF_RenderThreadSafe);
-
-TAutoConsoleVariable<int32> CVarFFXFIUIMode(
-	TEXT("r.FidelityFX.FI.UIMode"),
-	0,
-	TEXT("The method to render the UI when using Frame Generation.\n")
-	TEXT("- Slate Redraw (0): will cause Slate to render the UI on to both the real & generated images each frame, this is higher quality but requires UI elements to be able to render multiple times per game frame.\n")
-	TEXT("- UI Extraction (1): will compare the pre- & post- UI frame to extract the UI and copy it on to the generated frame, this might result in lower quality for translucent UI elements but doesn't require re-rendering UI elements."),
-	ECVF_ReadOnly);
-
-TAutoConsoleVariable<int32> CVarFFXFIUseDistortionTexture(
-	TEXT("r.FidelityFX.FI.UseDistortionTexture"),
-	0,
-	TEXT("Set to 1 to bind the UE distortion texture to the Frame Interpolation context to better interpolate distortion, set to 0 to ignore distortion (Default: 0).\n"),
-	ECVF_RenderThreadSafe);
-
-#if (UE_BUILD_DEBUG || UE_BUILD_DEVELOPMENT || UE_BUILD_TEST)
-TAutoConsoleVariable<int32> CVarFFXFIShowDebugTearLines(
-	TEXT("r.FidelityFX.FI.ShowDebugTearLines"),
-	0,
-	TEXT("Show the debug tear lines when running Frame Interpolation."),
-	ECVF_RenderThreadSafe);
-
-TAutoConsoleVariable<int32> CVarFFXFIShowDebugView(
-	TEXT("r.FidelityFX.FI.ShowDebugView"),
-	0,
-	TEXT("Show the debug view when running Frame Interpolation."),
-	ECVF_RenderThreadSafe);
-#endif
-
-TAutoConsoleVariable<int32> CVarFFXFIRequestProvider(
-	TEXT("r.FidelityFX.FI.RequestProvider"),
-	0,
-	TEXT("Assigns the FrameInterpolation provider to a specific implementation of FI.  Can be used to request selection of FSR3 frame generation on a configuration that should support FSR4, for example.  Has no effect if the FI provider cannot be found.  0 is disabled, disabled by default."),
-	ECVF_RenderThreadSafe
-);
-
-
-//-------------------------------------------------------------------------------------
-// Console variables for the D3D12 backend.
-//-------------------------------------------------------------------------------------
-TAutoConsoleVariable<int32> CVarFSROverrideSwapChainDX12(
-	TEXT("r.FidelityFX.FI.OverrideSwapChainDX12"),
-	1,
-	TEXT("True to use FSR's D3D12 swap-chain override that improves frame pacing. Default is 1."),
-	ECVF_ReadOnly
-);
-
-TAutoConsoleVariable<int32> CVarFSRAllowAsyncWorkloads(
-	TEXT("r.FidelityFX.FI.AllowAsyncWorkloads"),
-	0,
-	TEXT("True to use async. execution of Frame Interpolation, 0 to run Frame Interpolation synchronously with the game. Default is 0."),
-	ECVF_ReadOnly
-);
-
 //-------------------------------------------------------------------------------------
 // Console variables for older builds
 //-------------------------------------------------------------------------------------
@@ -442,11 +362,16 @@ TAutoConsoleVariable<int32> CVarHDRMaxLuminance(
 //-------------------------------------------------------------------------------------
 void FFXFSRSettingsModule::StartupModule()
 {
-#if UE_VERSION_AT_LEAST(5, 1, 0)
-	UE::ConfigUtilities::ApplyCVarSettingsFromIni(TEXT("/Script/FFXFSRSettings.FFXFSRSettings"), *GEngineIni, ECVF_SetByProjectSetting);
-#else
-	ApplyCVarSettingsFromIni(TEXT("/Script/FFXFSRSettings.FFXFSRSettings"), *GEngineIni, ECVF_SetByProjectSetting);
-#endif
+	// Apply only registered upscaling settings. Older configs can still
+	// contain FI/DX12 keys, which must not create placeholder CVars.
+	UE::ConfigUtilities::ForEachCVarInSectionFromIni(TEXT("/Script/FFXFSRSettings.FFXFSRSettings"), *GEngineIni,
+		[](IConsoleVariable* CVar, const FString& Name, const FString& Value)
+		{
+			if (Name.StartsWith(TEXT("r.FidelityFX.FSR.")))
+			{
+				CVar->Set(*Value, ECVF_SetByProjectSetting);
+			}
+		});
 }
 
 void FFXFSRSettingsModule::ShutdownModule()

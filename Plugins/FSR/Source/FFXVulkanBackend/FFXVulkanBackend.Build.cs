@@ -12,8 +12,11 @@ public class FFXVulkanBackend : ModuleRules
 			"Core", "Projects", "RenderCore", "RHI", "VulkanRHI", "FFXShared", "FFXFSRApi"
 		});
 		AddEngineThirdPartyPrivateStaticDependencies(Target, "Vulkan");
-		RuntimeDependencies.Add(Path.Combine(PluginDirectory, "LICENSE.txt"), StagedFileType.NonUFS);
-		RuntimeDependencies.Add(Path.Combine(PluginDirectory, "ffx-vk-linux.LICENSE"), StagedFileType.NonUFS);
+		foreach (string Notice in new[] { "LICENSE.txt", "ffx-vk-linux.LICENSE", "THIRD-PARTY-NOTICES.md", "AMD-SDK-3RDPARTY.md", "SDK-SHA256SUMS" })
+		{
+			RuntimeDependencies.Add(Path.Combine(PluginDirectory, Notice), StagedFileType.NonUFS);
+		}
+		RuntimeDependencies.Add(Path.Combine(PluginDirectory, "Tools", "run-with-fsr4.sh"), StagedFileType.NonUFS);
 		RuntimeDependencies.Add(Path.Combine(PluginDirectory, "Source", "fidelityfx-sdk", "Kits", "FidelityFX", "docs", "license.md"),
 			StagedFileType.NonUFS);
 

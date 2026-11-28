@@ -76,26 +76,6 @@ enum class EFFXFSRLandscapeHISMMode : int32
 	StaticWPO UMETA(DisplayName = "Instances with World-Position-Offset"),
 };
 
-//-------------------------------------------------------------------------------------
-// The modes for rendering UI when using Frame Generation.
-//-------------------------------------------------------------------------------------
-UENUM()
-enum class EFFXFSRFrameGenUIMode : int32
-{
-	SlateRedraw UMETA(DisplayName = "Slate Redraw"),
-	UIExtraction UMETA(DisplayName = "UI Extraction")
-};
-
-//-------------------------------------------------------------------------------------
-// The modes for pacing frames when using the RHI backend.
-//-------------------------------------------------------------------------------------
-UENUM()
-enum class EFFXFSRPaceRHIFrameMode : int32
-{
-	None UMETA(DisplayName = "None"),
-	CustomPresentVSync UMETA(DisplayName = "Custom Present VSync")
-};
-
 //------------------------------------------------------------------------------------------------------
 // Console variables that control how FSR Upscaling operates.
 //------------------------------------------------------------------------------------------------------
@@ -143,27 +123,6 @@ extern FFXFSRSETTINGS_API TAutoConsoleVariable<float> CVarFSRMinDisocclutionAccu
 extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarFSRDeferDelete;
 extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarFSRRequestProvider;
 
-//------------------------------------------------------------------------------------------------------
-// Console variables for Frame Interpolation.
-//------------------------------------------------------------------------------------------------------
-extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarEnableFFXFI;
-extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarFFXFICaptureDebugUI;
-extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarFFXFIUpdateGlobalFrameTime;
-extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarFFXFIModifySlateDeltaTime;
-extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarFFXFIUIMode;
-extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarFFXFIUseDistortionTexture;
-#if (UE_BUILD_DEBUG || UE_BUILD_DEVELOPMENT || UE_BUILD_TEST)
-extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarFFXFIShowDebugTearLines;
-extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarFFXFIShowDebugView;
-#endif
-extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarFFXFIRequestProvider;
-
-//-------------------------------------------------------------------------------------
-// Console variables for the D3D12 backend.
-//-------------------------------------------------------------------------------------
-extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarFSROverrideSwapChainDX12;
-extern FFXFSRSETTINGS_API TAutoConsoleVariable<int32> CVarFSRAllowAsyncWorkloads;
-
 //-------------------------------------------------------------------------------------
 // Settings for FSR exposed through the Editor UI.
 //-------------------------------------------------------------------------------------
@@ -193,30 +152,6 @@ public:
 
 	UPROPERTY(Config, EditAnywhere, Category = "General Settings", meta = (ConsoleVariable = "r.FidelityFX.FSR.UseSSRExperimentalDenoiser", DisplayName = "Use SSR Experimental Denoiser", ToolTip = "Set to 1 to use r.SSR.ExperimentalDenoiser when FSR is enabled. This is required when r.FidelityFX.FSR.CreateReactiveMask is enabled as the FSR plugin sets r.SSR.ExperimentalDenoiser to 1 in order to capture reflection data to generate the reactive mask."))
 		bool bUseSSRExperimentalDenoiser;
-
-	UPROPERTY(Config, EditAnywhere, Category = "Frame Generation Settings", meta = (ConsoleVariable = "r.FidelityFX.FI.Enabled", DisplayName = "Frame Generation Enabled"))
-		bool bFrameGenEnabled;
-
-	UPROPERTY(Config, EditAnywhere, Category = "Frame Generation Settings", meta = (ConsoleVariable = "r.FidelityFX.FI.CaptureDebugUI", DisplayName = "Capture Debug UI", ToolTip = "Force FidelityFX Frame Generation to detect and copy any debug UI which only renders on the first invocation of Slate's DrawWindow command."))
-		bool bCaptureDebugUI;
-
-	UPROPERTY(Config, EditAnywhere, Category = "Frame Generation Settings", meta = (ConsoleVariable = "r.FidelityFX.FI.UpdateGlobalFrameTime", DisplayName = "Update Global Frame Time", ToolTip = "Update the GAverageMS and GAverageFPS engine globals with the frame time & FPS including frame generation."))
-		bool bUpdateGlobalFrameTime;
-
-	UPROPERTY(Config, EditAnywhere, Category = "Frame Generation Settings", meta = (ConsoleVariable = "r.FidelityFX.FI.ModifySlateDeltaTime", DisplayName = "Modify Slate Delta Time", ToolTip = "Set the FSlateApplication delta time to 0.0 when redrawing the UI for the 'Slate Redraw' UI mode to prevent widgets' NativeTick implementations updating incorrectly, ignored when using 'UI Extraction'."))
-		bool bModifySlateDeltaTime;
-
-	UPROPERTY(Config, EditAnywhere, Category = "Frame Generation Settings", meta = (ConsoleVariable = "r.FidelityFX.FI.UIMode", DisplayName = "UI Mode", ToolTip = "The method to render the UI when using Frame Generation.\nSlate Redraw (0): will cause Slate to render the UI on to both the real & generation images each frame, this is higher quality but requires UI elements to be able to render multiple times per game frame.\nUI Extraction (1): will compare the pre & post UI frame to extract the UI and copy it on to the generated frame, this might result in lower quality for translucent UI elements but doesn't require re-rendering UI elements."))
-		EFFXFSRFrameGenUIMode UIMode;
-
-	UPROPERTY(Config, EditAnywhere, Category = "Frame Generation Settings", meta = (ConsoleVariable = "r.FidelityFX.FI.UseDistortionTexture", DisplayName = "Use Distortion Texture", ToolTip = "Set to 1 to bind the UE distortion texture to the Frame Interpolation context to better interpolate distortion, set to 0 to ignore distortion."))
-		bool bUseDistortionTexture;
-
-	UPROPERTY(Config, EditAnywhere, Category = "Frame Generation Settings", meta = (ConsoleVariable = "r.FidelityFX.FI.AllowAsyncWorkloads", DisplayName = "D3D12 Async. Interpolation", ToolTip = "True to use async. execution of Frame Interpolation, false to run Frame Interpolation synchronously with the game."))
-		bool bD3D12AsyncInterpolation;
-
-	UPROPERTY(Config, EditAnywhere, Category = "Frame Generation Settings", meta = (ConsoleVariable = "r.FidelityFX.FI.OverrideSwapChainDX12", DisplayName = "D3D12 Async. Present", ToolTip = "True to use FSR's D3D12 swap-chain override that improves frame pacing."))
-		bool bD3D12AsyncPresent;
 
 	UPROPERTY(Config, EditAnywhere, Category = "Quality Settings", meta = (ConsoleVariable = "r.FidelityFX.FSR.QualityMode", DisplayName = "Quality Mode", ToolTip = "Selects the default quality mode to be used when upscaling with FSR."))
 		EFFXFSRQualityMode QualityMode;

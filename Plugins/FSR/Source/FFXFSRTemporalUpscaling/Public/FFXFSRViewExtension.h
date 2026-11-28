@@ -41,20 +41,16 @@ public:
 
 	void BeginRenderViewFamily(FSceneViewFamily& InViewFamily) override;
 #if UE_VERSION_AT_LEAST(5, 0, 0)
-	void PreRenderViewFamily_RenderThread(FRenderGraphType& GraphBuilder, FSceneViewFamily& InViewFamily) override;
 	void PreRenderView_RenderThread(FRenderGraphType& GraphBuilder, FSceneView& InView) override;
 	void PostRenderViewFamily_RenderThread(FRenderGraphType& GraphBuilder, FSceneViewFamily& InViewFamily) override;
 #else
-	void PreRenderViewFamily_RenderThread(FRHICommandListImmediate& RHICmdList, FSceneViewFamily& InViewFamily) override;
 	void PreRenderView_RenderThread(FRHICommandListImmediate& RHICmdList, FSceneView& InView) override;
 	void PostRenderViewFamily_RenderThread(FRHICommandListImmediate& RHICmdList, FSceneViewFamily& InViewFamily) override;
 #endif
 	void PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder, const FSceneView& View, const FPostProcessingInputs& Inputs) override;
 
 private:
-	int32 PreviousFSRState;
-	int32 PreviousFSRStateRT;
-	int32 CurrentFSRStateRT;
+	bool PreviousFSRState = false;
 	float MinAutomaticViewMipBiasMin;
 	float MinAutomaticViewMipBiasOffset;
 	int32 VertexDeformationOutputsVelocity;
