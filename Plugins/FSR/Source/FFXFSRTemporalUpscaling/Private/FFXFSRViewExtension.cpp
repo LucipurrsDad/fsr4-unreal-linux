@@ -88,13 +88,7 @@ FFXFSRViewExtension::FFXFSRViewExtension(const FAutoRegister& AutoRegister) : FS
 	static IConsoleVariable* CVarSeparateTranslucency = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SeparateTranslucency"));
 	static IConsoleVariable* CVarSSRExperimentalDenoiser = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SSR.ExperimentalDenoiser"));
 
-#if FFX_ENABLE_DX12
-	FString RHIName = GDynamicRHI->GetName();
-	if (RHIName == FFXFSRStrings::D3D12)
-	{
-		bFSRSupported = true;
-	}
-#endif
+	bFSRSupported = GDynamicRHI && GDynamicRHI->GetInterfaceType() == ERHIInterfaceType::Vulkan;
 
 	PreviousFSRState = CVarEnableFSR.GetValueOnAnyThread();
 	PreviousFSRStateRT = CVarEnableFSR.GetValueOnAnyThread();

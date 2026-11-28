@@ -51,7 +51,6 @@
 #endif
 #include "FFXFSRSettings.h"
 #include "FFXRDGBuilder.h"
-#include "FFXOverrides.h"
 
 #if UE_VERSION_AT_LEAST(5, 8, 0)
 #define FSR_USE_RHI_NEW_GPU_PROFILER 1
@@ -101,6 +100,7 @@ public:
 		SHADER_PARAMETER_RDG_TEXTURE_SRV(Texture2D, InputVelocity)
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D, OutputTexture)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, OutputDepth)
 	END_SHADER_PARAMETER_STRUCT()
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -438,22 +438,16 @@ bool IsFFXFSRSSRTemporalPassRequired(const FViewInfo& View)
 	return View.AntiAliasingMethod != AAM_TemporalAA || (CVarSSRTemporalEnabled && CVarSSRTemporalEnabled->GetValueOnAnyThread() != 0);
 }
 
-static inline float FFXFSRGetScreenResolutionFromScalingMode(IFFXSharedBackend* ApiAccesor, FfxApiUpscaleQualityMode QualityMode)
+static float FFXFSRGetScreenResolutionFromScalingMode(FfxApiUpscaleQualityMode QualityMode)
 {
-	float UpscaleRatio = 1.f;
-	if (ApiAccesor)
+	switch (QualityMode)
 	{
-		ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode Desc;
-		Desc.header.pNext = nullptr;
-		Desc.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE;
-		Desc.qualityMode = QualityMode;
-		Desc.pOutUpscaleRatio = &UpscaleRatio;
-
-		check(ApiAccesor);
-		auto Code = ApiAccesor->ffxQuery(nullptr, &Desc.header);
-		check(Code == FFX_API_RETURN_OK);
+	case FFX_UPSCALE_QUALITY_MODE_QUALITY: return 1.0f / 1.5f;
+	case FFX_UPSCALE_QUALITY_MODE_BALANCED: return 1.0f / 1.7f;
+	case FFX_UPSCALE_QUALITY_MODE_PERFORMANCE: return 1.0f / 2.0f;
+	case FFX_UPSCALE_QUALITY_MODE_ULTRA_PERFORMANCE: return 1.0f / 3.0f;
+	default: return 1.0f;
 	}
-	return 1.0f / UpscaleRatio;
 }
 
 #if UE_VERSION_AT_LEAST(5, 0, 0)
@@ -925,20 +919,12 @@ IFFXSharedBackend* FFXFSRTemporalUpscaler::GetApiAccessor(EFFXBackendAPI& Api)
 {
 	IFFXSharedBackend* ApiAccessor = nullptr;
 	
-#if FFX_ENABLE_DX12
-	FString RHIName = GDynamicRHI->GetName();
-	if (RHIName == FFXFSRStrings::D3D12)
+	if (GDynamicRHI && GDynamicRHI->GetInterfaceType() == ERHIInterfaceType::Vulkan)
 	{
-		IFFXSharedBackendModule* DX12Backend = FModuleManager::GetModulePtr<IFFXSharedBackendModule>(TEXT("FFXD3D12Backend"));
-		if (DX12Backend)
-		{
-			ApiAccessor = DX12Backend->GetBackend();
-			check(ApiAccessor);
-			
-			Api = EFFXBackendAPI::D3D12;
-		}
+		auto& Backend = FModuleManager::LoadModuleChecked<IFFXSharedBackendModule>(TEXT("FFXVulkanBackend"));
+		ApiAccessor = Backend.GetBackend();
+		Api = ApiAccessor->GetAPI();
 	}
-#endif
 
 	return ApiAccessor;
 }
@@ -948,9 +934,8 @@ float FFXFSRTemporalUpscaler::GetResolutionFraction(uint32 Mode)
 	float ResolutionFraction = 1.f;
 	if (Mode != 0)
 	{
-		EFFXBackendAPI Api;
 		FfxApiUpscaleQualityMode QualityMode = FMath::Clamp<FfxApiUpscaleQualityMode>((FfxApiUpscaleQualityMode)Mode, HighestResolutionQualityMode, LowestResolutionQualityMode);
-		ResolutionFraction = FFXFSRGetScreenResolutionFromScalingMode(GetApiAccessor(Api), QualityMode);
+		ResolutionFraction = FFXFSRGetScreenResolutionFromScalingMode(QualityMode);
 	}
 	return ResolutionFraction;
 }
@@ -960,11 +945,11 @@ void FFXFSRTemporalUpscaler::OnFSRMessage(uint32 type, const wchar_t* message)
 {
 	if (type == FFX_API_MESSAGE_TYPE_ERROR)
 	{
-		UE_LOG(LogFSR, Error, TEXT("%s"), message);
+		UE_LOG(LogFSR, Error, TEXT("%s"), StringCast<TCHAR>(message).Get());
 	}
 	else if (type == FFX_API_MESSAGE_TYPE_WARNING)
 	{
-		UE_LOG(LogFSR, Warning, TEXT("%s"), message);
+		UE_LOG(LogFSR, Warning, TEXT("%s"), StringCast<TCHAR>(message).Get());
 	}
 }
 #endif // DO_CHECK || DO_GUARD_SLOW || DO_ENSURE
@@ -989,7 +974,7 @@ void FFXFSRTemporalUpscaler::RestoreScreenPercentage()
 	ScreenPercentage->Set(SavedScreenPercentage);
 	EConsoleVariableFlags flags = ScreenPercentage->GetFlags();
 	if ((flags & ECVF_SetByMask) <= ECVF_SetByCode) {
-		ScreenPercentage->SetFlags(EConsoleVariableFlags(flags & ECVF_FlagMask | SavedScreenPercentageSetByFlags));
+		ScreenPercentage->SetFlags(EConsoleVariableFlags((flags & ECVF_FlagMask) | SavedScreenPercentageSetByFlags));
 	}
 }
 
@@ -1030,11 +1015,12 @@ void FFXFSRTemporalUpscaler::Initialize() const
 		if (!ApiAccessor)
 		{
 			Api = EFFXBackendAPI::Unsupported;
-			UE_LOG(LogFSR, Error, TEXT("FSR Temporal Upscaler not supported by '%s' rhi"), *RHIName);
+			UE_LOG(LogFSR, Fatal, TEXT("FSR 4.1.2 requires Vulkan; active RHI is '%s'"), *RHIName);
 		}
 
 		if (IsApiSupported())
 		{
+			ApiAccessor->Init();
 			// Wrap any existing denoiser API as we override this to be able to generate the reactive mask.
 			WrappedDenoiser = GScreenSpaceDenoiser;
 			if (!WrappedDenoiser)
@@ -1083,9 +1069,6 @@ void FFXFSRTemporalUpscaler::AddPasses(
 #else
 	bool const bValidEyeAdaptation = View.HasValidEyeAdaptationTexture();
 #endif
-	bool const bRequestedAutoExposure = static_cast<bool>(CVarFSRAutoExposure.GetValueOnRenderThread());
-	bool const bUseAutoExposure = bRequestedAutoExposure || !bValidEyeAdaptation;
-
 	PreAlpha.Target = nullptr;
 	PreAlpha.Resolve = nullptr;
 
@@ -1446,6 +1429,9 @@ void FFXFSRTemporalUpscaler::AddPasses(
 		}
 
 		FRDGTextureRef MotionVectorTexture = GraphBuilder.RegisterExternalTexture(MotionVectorRT);
+		FRDGTextureRef FsrDepth = GraphBuilder.CreateTexture(
+			FRDGTextureDesc::Create2D(InputExtentsQuantized, PF_R32_FLOAT, FClearValueBinding::None,
+				TexCreate_ShaderResource | TexCreate_UAV), TEXT("FFXFSRDepth"));
 		{
 			FFXFSRConvertVelocityCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FFXFSRConvertVelocityCS::FParameters>();
 			FRDGTextureUAVDesc OutputDesc(MotionVectorTexture);
@@ -1457,6 +1443,7 @@ void FFXFSRTemporalUpscaler::AddPasses(
 			PassParameters->View = View.ViewUniformBuffer;
 
 			PassParameters->OutputTexture = GraphBuilder.CreateUAV(OutputDesc);
+			PassParameters->OutputDepth = GraphBuilder.CreateUAV(FsrDepth);
 
 			TShaderMapRef<FFXFSRConvertVelocityCS> ComputeShaderFSR(View.ShaderMap);
 			FComputeShaderUtils::AddPass(
@@ -1490,18 +1477,6 @@ void FFXFSRTemporalUpscaler::AddPasses(
 				SceneColor = TempSceneColor;
 			}
 
-			FRDGTextureDesc SplitDepthDesc = FRDGTextureDesc::Create2D(InputExtentsQuantized, SceneDepth->Desc.Format, FClearValueBinding::Black, SceneDepth->Desc.Flags);
-			FRDGTextureRef TempSceneDepth = GraphBuilder.CreateTexture(SplitDepthDesc, TEXT("FFXFSRSubrectDepth"));
-
-			AddCopyTexturePass(
-				GraphBuilder,
-				SceneDepth,
-				TempSceneDepth,
-				View.ViewRect.Min,
-				FIntPoint::ZeroValue,
-				View.ViewRect.Size());
-
-			SceneDepth = TempSceneDepth;
 		}
 
 		//-------------------
@@ -1581,10 +1556,6 @@ void FFXFSRTemporalUpscaler::AddPasses(
 				Params.maxRenderSize.height = InputExtents.Y;
 				Params.maxRenderSize.width = InputExtents.X;
 
-				// CVar params:
-				// Compute Auto Exposure requires wave operations or D3D12.
-				Params.flags |= bUseAutoExposure ? FFX_UPSCALE_ENABLE_AUTO_EXPOSURE : 0;
-
 #if DO_CHECK || DO_GUARD_SLOW || DO_ENSURE
 				// Register message callback
 				Params.flags |= FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
@@ -1596,6 +1567,10 @@ void FFXFSRTemporalUpscaler::AddPasses(
 			// The current custom history is the ideal, but the recently released states can be reused with a simple reset too when the engine cuts the history.
 			// This reduces the memory churn imposed by camera cuts.
 			int RequestedFSRProvider = CVarFSRRequestProvider.GetValueOnRenderThread();
+			if (RequestedFSRProvider != 0 && RequestedFSRProvider != 4)
+			{
+				UE_LOG(LogFSR, Fatal, TEXT("Requested FSR provider %d. This Linux plugin only supports AMD FSR 4.1.2."), RequestedFSRProvider);
+			}
 
 			if (HasValidContext)
 			{
@@ -1647,37 +1622,18 @@ void FFXFSRTemporalUpscaler::AddPasses(
 
 			if (!HasValidContext)
 			{
-				if (AvailableStates.Num() > 0)
-				{
-					struct FfxApiEffectMemoryUsage GpuMemoryUsage = { 0 };
-					struct ffxQueryDescUpscaleGetGPUMemoryUsageV2 UpscalerGetGPUMemoryUsage = { 0 };
-					UpscalerGetGPUMemoryUsage.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE_V2;
-					UpscalerGetGPUMemoryUsage.device = GDynamicRHI->RHIGetNativeDevice();
-					UpscalerGetGPUMemoryUsage.maxRenderSize = Params.maxRenderSize;
-					UpscalerGetGPUMemoryUsage.maxUpscaleSize = Params.maxUpscaleSize;
-					UpscalerGetGPUMemoryUsage.flags = Params.flags;
-					UpscalerGetGPUMemoryUsage.gpuMemoryUsageUpscaler = &GpuMemoryUsage;
-
-					{
-						if (ensure(ApiAccessor->ffxQuery(nullptr, &UpscalerGetGPUMemoryUsage.header) == FFX_API_RETURN_OK))
-						{
-							uint64 AvailableVRAM = ApiAccessor->GetAvailableVRAM();
-
-							// include some padding for fragmentation
-							if (AvailableVRAM < GpuMemoryUsage.totalUsageInBytes * 2ull)
-							{
-								ImmediateCleanup();
-							}
-						}
-					}
-				}
-
 				// For a new context, allocate the necessary scratch memory for the chosen backend
 				FSRState = new FFXFSRState(ApiAccessor);
+				bHistoryValid = false;
 			}
 
 			FSRState->LastUsedFrame = GFrameCounterRenderThread;
 			FSRState->ViewID = View.ViewState->UniqueID;
+			if (!(Params.flags & FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION) && FSRState->PreviousRenderSize != InputExtents)
+			{
+				bHistoryValid = false;
+			}
+			FSRState->PreviousRenderSize = InputExtents;
 
 			//-------------------------------------------------------------------------------------------------------------------------------------------------
 			// Update History Data (Part 1)
@@ -1710,48 +1666,18 @@ void FFXFSRTemporalUpscaler::AddPasses(
 			if (!HasValidContext)
 			{
 				ffxCreateContextDescUpscaleVersion upscaleVersion = {};
-
-				if (RequestedFSRProvider > 0 && RequestedFSRProvider < 4)
-				{
-					FString versionString;
-					if (FfxTryOverrideContextVersion(Params, RequestedFSRProvider, &versionString))
-					{
-						UE_LOG(LogFSR, Log, TEXT("Forcing FSR Upscaling to version '%s' because of r.FidelityFX.FSR.RequestProvider=%d"), *versionString, RequestedFSRProvider);
-					}
-					else
-					{
-						UE_LOG(LogFSR, Warning, TEXT("Could not find a legal FSR Upscaling provider for r.FidelityFX.FSR.RequestProvider=%d.  Falling back to the default provider for current configuration."), RequestedFSRProvider);
-					}
-				}
 				FSRState->RequestedFSRProvider = RequestedFSRProvider;
-
-				if (Params.header.pNext == nullptr)
+				upscaleVersion.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+				upscaleVersion.version = FFX_UPSCALER_VERSION;
+				Params.header.pNext = &upscaleVersion.header;
+				const ffxReturnCode_t ErrorCode = ApiAccessor->ffxCreateContext(&FSRState->Fsr, &Params.header);
+				if (ErrorCode != FFX_API_RETURN_OK)
 				{
-					upscaleVersion.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
-					upscaleVersion.header.pNext = nullptr;
-					upscaleVersion.version = FFX_UPSCALER_VERSION;
-					Params.header.pNext = &upscaleVersion.header;
+					UE_LOG(LogFSR, Fatal, TEXT("Unable to create AMD FSR 4.1.2 context (FFX result %u)"), ErrorCode);
 				}
-
-				FfxErrorCode ErrorCode = ApiAccessor->ffxCreateContext(&FSRState->Fsr, &Params.header);
-				check(ErrorCode == FFX_OK);
-				if (ErrorCode == FFX_OK)
-				{
-					FMemory::Memcpy(FSRState->Params, Params);
-
-					// during context creation, different underlying providers may be selected for different application or hardware configurations, 
-					//  and they may require different sets of resources.  avoid wasting cycles preparing and submitting resources that won't be used.
-					bool resourcesPopulated = QueryCurrentlyUsedResources(ApiAccessor, &FSRState->Fsr);
-					check(resourcesPopulated);
-
-					ffxQueryGetProviderVersion Desc = {};
-					Desc.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-					Desc.header.pNext = nullptr;
-					if (ensure(ApiAccessor->ffxQuery(&FSRState->Fsr, &Desc.header) == FFX_API_RETURN_OK))
-					{
-						UE_LOG(LogFSR, Log, TEXT("Successfully initialized FSR Upscaling provider using version '%s'"), *FString(Desc.versionName));
-					}
-				}
+				Params.header.pNext = nullptr;
+				FSRState->Params = Params;
+				QueryCurrentlyUsedResources(ApiAccessor, &FSRState->Fsr);
 			}
 		}
 
@@ -1774,7 +1700,7 @@ void FFXFSRTemporalUpscaler::AddPasses(
 
 			// Engine parameters:
 #if UE_VERSION_AT_LEAST(5, 0, 0)
-			FsrDispatchParams.frameTimeDelta = View.Family->Time.GetDeltaWorldTimeSeconds() * 1000.f;
+			FsrDispatchParams.frameTimeDelta = FMath::Max(1.f, View.Family->Time.GetDeltaWorldTimeSeconds() * 1000.f);
 #else
 			FsrDispatchParams.frameTimeDelta = View.Family->DeltaWorldTime * 1000.f;
 #endif
@@ -1784,6 +1710,8 @@ void FFXFSRTemporalUpscaler::AddPasses(
 
 			FsrDispatchParams.renderSize.width = InputExtents.X;
 			FsrDispatchParams.renderSize.height = InputExtents.Y;
+			FsrDispatchParams.upscaleSize.width = OutputExtents.X;
+			FsrDispatchParams.upscaleSize.height = OutputExtents.Y;
 
 			// Parameters for motion vectors:
 			FsrDispatchParams.motionVectorScale.x = InputExtents.X;
@@ -1820,12 +1748,12 @@ void FFXFSRTemporalUpscaler::AddPasses(
 		//------------------------------
 		FFXFSRPass::FParameters* PassParameters = GraphBuilder.AllocParameters<FFXFSRPass::FParameters>();
 		PassParameters->ColorTexture = SceneColor;
-		PassParameters->DepthTexture = SceneDepth;
+		PassParameters->DepthTexture = FsrDepth;
 		PassParameters->VelocityTexture = MotionVectorTexture;
 		if (bValidEyeAdaptation)
 		{
 #if UE_VERSION_AT_LEAST(5, 2, 0)
-			FRDGTextureDesc ExposureDesc = FRDGTextureDesc::Create2D({ 1,1 }, PF_A32B32G32R32F, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV);
+			FRDGTextureDesc ExposureDesc = FRDGTextureDesc::Create2D({ 1,1 }, PF_R32_FLOAT, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV);
 			FRDGTextureRef ExposureTexture = GraphBuilder.CreateTexture(ExposureDesc, TEXT("FSRExposureTexture"));
 
 			FFXFSRCopyExposureCS::FParameters* ExposureCopyPassParameters = GraphBuilder.AllocParameters<FFXFSRCopyExposureCS::FParameters>();
@@ -1846,22 +1774,20 @@ void FFXFSRTemporalUpscaler::AddPasses(
 			PassParameters->ExposureTexture = GetEyeAdaptationTexture(GraphBuilder, View);
 #endif
 		}
+		else
+		{
+			const FRDGTextureDesc ExposureDesc = FRDGTextureDesc::Create2D({1, 1}, PF_R32_FLOAT,
+				FClearValueBinding::White, TexCreate_ShaderResource | TexCreate_UAV);
+			PassParameters->ExposureTexture = GraphBuilder.CreateTexture(ExposureDesc, TEXT("FSRUnitExposure"));
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(PassParameters->ExposureTexture), FVector4f(1, 1, 1, 1));
+		}
 		PassParameters->ReactiveMaskTexture = ReactiveMaskTexture;
 		PassParameters->CompositeMaskTexture = CompositeMaskTexture;
 		PassParameters->OutputTexture = OutputTexture;
 
-		TArray<TPair<FfxApiConfigureUpscaleKey, float>> ConfigureUpscalerKeyValues = {
-			{FFX_API_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR, CVarFSRVelocityFactor.GetValueOnRenderThread()},
-			{FFX_API_CONFIGURE_UPSCALE_KEY_FREACTIVENESSSCALE, CVarFSRReactivenessScale.GetValueOnRenderThread()},
-			{FFX_API_CONFIGURE_UPSCALE_KEY_FSHADINGCHANGESCALE, CVarFSRShadingChangeScale.GetValueOnRenderThread()},
-			{FFX_API_CONFIGURE_UPSCALE_KEY_FACCUMULATIONADDEDPERFRAME, CVarFSRAccumulationAddedPerFrame.GetValueOnRenderThread()},
-			{FFX_API_CONFIGURE_UPSCALE_KEY_FMINDISOCCLUSIONACCUMULATION, CVarFSRMinDisocclutionAccumulation.GetValueOnRenderThread()}
-		};
-
 		auto* ApiAccess = ApiAccessor;
-		auto CurrentApi = Api;
-		
-		GraphBuilder.AddPass(RDG_EVENT_NAME("FidelityFX-FSR"), PassParameters, ERDGPassFlags::Compute | ERDGPassFlags::Raster | ERDGPassFlags::SkipRenderPass, [&View, &PassInputs, CurrentApi, ApiAccess, PassParameters, PrevCustomHistory, FsrDispatchParamsPtr, FSRState, ConfigureUpscalerKeyValues](FRHICommandListImmediate& RHICmdList)
+
+		GraphBuilder.AddPass(RDG_EVENT_NAME("FidelityFX-FSR"), PassParameters, ERDGPassFlags::Compute | ERDGPassFlags::Raster | ERDGPassFlags::SkipRenderPass, [ApiAccess, PassParameters, PrevCustomHistory, FsrDispatchParamsPtr, FSRState](FRHICommandListImmediate& RHICmdList)
 		{
 			//----------------------------------------------------------
 			// Organize Inputs (Part 2)
@@ -1953,23 +1879,14 @@ void FFXFSRTemporalUpscaler::AddPasses(
 				// Dispatch FSR
 				//   Push the FSR algorithm directly onto the underlying graphics APIs command list.
 				//-------------------------------------------------------------------------------------
-				RHICmdList.EnqueueLambda([FSRState, DispatchParams, ApiAccess, Texture, ConfigureUpscalerKeyValues, Fence](FRHICommandListImmediate& cmd) mutable
+				RHICmdList.EnqueueLambda([FSRState, DispatchParams, ApiAccess, Texture, Fence](FRHICommandListImmediate& cmd) mutable
 				{
-					ffxReturnCode_t Code;
-					for (auto& kv : ConfigureUpscalerKeyValues) {
-						ffxConfigureDescUpscaleKeyValue UpscalerKeyValueConfig;
-						UpscalerKeyValueConfig.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
-						UpscalerKeyValueConfig.header.pNext = nullptr;
-						UpscalerKeyValueConfig.key = kv.Key;
-						UpscalerKeyValueConfig.u64 = 0;
-						UpscalerKeyValueConfig.ptr = &kv.Value;
-						Code = ApiAccess->ffxConfigure(&FSRState->Fsr, &UpscalerKeyValueConfig.header);
-						check(Code == FFX_API_RETURN_OK);
-					}
-
 					DispatchParams.commandList = ApiAccess->GetNativeCommandBuffer(cmd, Texture);
-					Code = ApiAccess->ffxDispatch(&FSRState->Fsr, &DispatchParams.header);
-					check(Code == FFX_API_RETURN_OK);
+					const ffxReturnCode_t Code = ApiAccess->ffxDispatch(&FSRState->Fsr, &DispatchParams.header, Fence);
+					if (Code != FFX_API_RETURN_OK)
+					{
+						UE_LOG(LogFSR, Fatal, TEXT("AMD FSR 4.1.2 dispatch failed (FFX result %u)"), Code);
+					}
 					
 					cmd.WriteGPUFence(Fence);
 				});
@@ -2040,7 +1957,7 @@ float FFXFSRTemporalUpscaler::GetMinUpsampleResolutionFraction() const
 {
 	if (IsApiSupported())
 	{
-		return FFXFSRGetScreenResolutionFromScalingMode(ApiAccessor, LowestResolutionQualityMode);
+		return FFXFSRGetScreenResolutionFromScalingMode(LowestResolutionQualityMode);
 	}
 	else
 	{
@@ -2056,7 +1973,7 @@ float FFXFSRTemporalUpscaler::GetMaxUpsampleResolutionFraction() const
 {
 	if (IsApiSupported())
 	{
-		return FFXFSRGetScreenResolutionFromScalingMode(ApiAccessor, HighestResolutionQualityMode);
+		return FFXFSRGetScreenResolutionFromScalingMode(HighestResolutionQualityMode);
 	}
 	else
 	{

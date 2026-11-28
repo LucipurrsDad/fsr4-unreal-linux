@@ -50,7 +50,7 @@ namespace FFXStrings
 
 enum class EFFXBackendAPI : uint8
 {
-	D3D12,
+	Vulkan,
 	Unsupported,
 	Unknown
 };
@@ -86,33 +86,13 @@ public:
 	virtual ffxReturnCode_t ffxDestroyContext(ffxContext* context) = 0;
 	virtual ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxConfigureDescHeader* desc) = 0;
 	virtual ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* desc) = 0;
-	virtual ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* desc) = 0;
+	virtual ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* desc, const FGPUFenceRHIRef& CompletionFence) = 0;
 
 	virtual void Init() = 0;
 	virtual EFFXBackendAPI GetAPI() const = 0;
-	virtual void SetFeatureLevel(ffxContext* context, ERHIFeatureLevel::Type FeatureLevel) = 0;
-
-	virtual FfxSwapchain GetSwapchain(void* swapChain) = 0;
-    virtual FfxApiResource GetNativeResource(FRHITexture* Texture, FfxApiResourceState State) = 0;
-    virtual FfxApiResource GetNativeResource(FRDGTexture* Texture, FfxApiResourceState State) = 0;
+	virtual FfxApiResource GetNativeResource(FRHITexture* Texture, FfxApiResourceState State) = 0;
 	virtual FfxCommandList GetNativeCommandBuffer(FRHICommandListImmediate& RHICmdList, FRHITexture* Texture) = 0;
-	virtual FfxShaderModel GetSupportedShaderModel() = 0;
-	virtual bool IsFloat16Supported() = 0;
-	virtual void ForceTransition(FRHICommandListImmediate& RHICmdList, FRHITexture* OutputTexture, ERHIAccess Access) = 0;
-	virtual void UpdateSwapChain(ffxContext* Context, ffxConfigureDescFrameGeneration& Desc) = 0;
-	virtual void UpdateSwapChain(ffxContext* Context, ffxConfigureDescFrameGeneration& Desc, ffxConfigureDescFrameGenerationRegisterDistortionFieldResource& DescDistortion) = 0;
-
-	virtual FfxApiResource GetInterpolationOutput(FfxSwapchain SwapChain) = 0;
-	virtual void* GetInterpolationCommandList(FfxSwapchain SwapChain) = 0;
-	virtual void RegisterFrameResources(FRHIResource* FIResources, uint64 FrameID) = 0;
-	virtual bool GetAverageFrameTimes(float& AvgTimeMs, float& AvgFPS) = 0;
-	virtual void CopySubRect(FfxCommandList CmdList, FfxApiResource Src, FfxApiResource Dst, FIntPoint OutputExtents, FIntPoint OutputPoint) = 0;
 	virtual void Flush(FRHITexture* Tex, FRHICommandListImmediate& RHICmdList) = 0;
-
-	// Blocks the calling thread until the RHI submission thread has executed every payload already queued for submission.
-	virtual void SyncToSubmissionThread() = 0;
-
-	virtual uint64 GetAvailableVRAM() = 0;
 
 #if UE_VERSION_OLDER_THAN(5, 0, 0)
 	static FRDGBuilder* GetGraphBuilder() { return GraphBuilder; }

@@ -335,8 +335,8 @@ TAutoConsoleVariable<float> CVarFSRMinDisocclutionAccumulation(
 
 TAutoConsoleVariable<int32> CVarFSRRequestProvider(
 	TEXT("r.FidelityFX.FSR.RequestProvider"),
-	0,
-	TEXT("Assigns the Upscaler provider to a specific implementation of FSR Upscaling.  Can be used to request selection of FSR3 on a configuration that should support FSR4, for example.  Has no effect if the FSR provider cannot be found.  0 is disabled, disabled by default."),
+	4,
+	TEXT("Requests the Vulkan FSR provider. 0 (default selection) and 4 both require FSR 4.1.2 on Linux."),
 	ECVF_RenderThreadSafe
 );
 

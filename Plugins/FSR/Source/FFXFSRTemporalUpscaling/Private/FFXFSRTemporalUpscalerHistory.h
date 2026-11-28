@@ -98,7 +98,8 @@ struct FFXFSRState : public FRHIResource
 
 	IFFXSharedBackend* Backend;
 	ffxCreateContextDescUpscale Params;
-	ffxContext Fsr;
+	ffxContext Fsr = nullptr;
+	FIntPoint PreviousRenderSize = FIntPoint::ZeroValue;
 	uint64 LastUsedFrame;
 	uint32 ViewID;
 	uint32 RequestedFSRProvider;

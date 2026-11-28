@@ -3,7 +3,7 @@
 	"Version": 1,
 	"VersionName": "4.1.2",
 	"FriendlyName": "FSR",
-	"Description": "FSR Upscaling and Frame Generation",
+	"Description": "AMD FSR 4.1.2 temporal upscaling for Linux Vulkan",
 	"Category": "Rendering",
 	"CreatedBy": "AMD",
 	"CreatedByURL": "https://gpuopen.com/unreal-engine/",
@@ -12,9 +12,9 @@
 	"SupportURL": "",
 	"EngineVersion": "5.6.0",
 	"CanContainContent": true,
-	"Installed": true,
+	"Installed": false,
 	"SupportedTargetPlatforms": [
-		"Win64"
+		"Linux"
 	],
 	"Modules": [
 		{
@@ -28,38 +28,12 @@
 			"LoadingPhase": "PostConfigInit"
 		},
 		{
-			"Name": "FFXOpticalFlowApi",
+			"Name": "FFXVulkanBackend",
 			"Type": "Runtime",
 			"LoadingPhase": "PostConfigInit"
-		},
-		{
-			"Name": "FFXFrameInterpolationApi",
-			"Type": "Runtime",
-			"LoadingPhase": "PostConfigInit"
-		},
-		{
-			"Name": "FFXD3D12",
-			"Type": "Runtime",
-			"LoadingPhase": "PostConfigInit",
-			"PlatformAllowList": [
-				"Win64"
-			]
-		},
-		{
-			"Name": "FFXD3D12Backend",
-			"Type": "Runtime",
-			"LoadingPhase": "PostSplashScreen",
-			"PlatformAllowList": [
-				"Win64"
-			]
 		},
 		{
 			"Name": "FFXFSRTemporalUpscaling",
-			"Type": "Runtime",
-			"LoadingPhase": "PostConfigInit"
-		},
-		{
-			"Name": "FFXFrameInterpolation",
 			"Type": "Runtime",
 			"LoadingPhase": "PostConfigInit"
 		},

@@ -1,0 +1,22 @@
+{
+	"FileVersion": 3,
+	"Category": "Rendering",
+	"Description": "Independent AMD FSR 4.1.2 Vulkan test project",
+	"Modules": [
+		{
+			"Name": "FsrVulkanTest",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "FSR",
+			"Enabled": true
+		},
+		{
+			"Name": "AndroidFileServer",
+			"Enabled": false
+		}
+	]
+}

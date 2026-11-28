@@ -30,7 +30,7 @@
 // SHADER RESOURCES
 //
 // =====================================================================================
-RWTexture2D<float4> ExposureTexture;
+RWTexture2D<float> ExposureTexture;
 
 // =====================================================================================
 //
@@ -40,5 +40,5 @@ RWTexture2D<float4> ExposureTexture;
 [numthreads(1, 1, 1)] 
 void MainCS(uint3 LocalThreadId : SV_GroupThreadID, uint3 WorkGroupId : SV_GroupID, uint3 DispatchThreadId : SV_DispatchThreadID)
 {
-    ExposureTexture[DispatchThreadId.xy] = EyeAdaptationLookupBuffer(EyeAdaptationBuffer);
+    ExposureTexture[DispatchThreadId.xy] = EyeAdaptationLookupBuffer(EyeAdaptationBuffer).x;
 }

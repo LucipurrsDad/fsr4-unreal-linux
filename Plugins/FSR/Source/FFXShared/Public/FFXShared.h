@@ -113,7 +113,7 @@
 //  #undef private
 // -----------------------------------------------------------------------------------------------------------------------------------------------
 #pragma warning(disable : 5103)
-#define FFX_BUILD_INCLUDE_PATH_INNER(name, major, minor, patch) F##name##Versions/F##name##_##major##_##minor##_##patch##.h
+#define FFX_BUILD_INCLUDE_PATH_INNER(name, major, minor, patch) F##name##Versions/F##name##_##major##_##minor##_##patch.h
 #define FFX_BUILD_INCLUDE_PATH(name, major, minor, patch) FFX_BUILD_INCLUDE_PATH_INNER(name, major, minor, patch)
 #define FFX_STRINGIFY_INNER(x) #x
 #define FFX_STRINGIFY(x) FFX_STRINGIFY_INNER(x)

@@ -1,0 +1,315 @@
+diff --git a/src/spirv_images.cpp b/src/spirv_images.cpp
+index 4430045..63d3be4 100644
+--- a/src/spirv_images.cpp
++++ b/src/spirv_images.cpp
+@@ -70,6 +70,18 @@ ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCo
+     spvContextDestroy(context);
+     if (parsed != SPV_SUCCESS) return invalid(problem);
+ 
++    bool matrixConversions = false;
++    if (driverCompatibility) {
++        for (auto& i : instructions) {
++            if (i.op() == Op::OpCapability && i.words[1] == uint32_t(spv::Capability::CooperativeMatrixConversionsNV)) {
++                // AMD SDK 2.4.0's FP8 modules use NV's spelling for matrix use
++                // conversions. RADV exposes the equivalent standardized EXT feature.
++                i.words[1] = uint32_t(spv::Capability::CooperativeMatrixConversionsEXT);
++                matrixConversions = true;
++            }
++        }
++    }
++
+     std::unordered_set<uint32_t> halves;
+     std::unordered_set<uint32_t> defined;
+     std::unordered_map<uint32_t, uint32_t> valueTypes;
+@@ -125,7 +137,28 @@ ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCo
+                 paddedWrites.insert(i.words[3]);
+         }
+     }
+-    if (!hasHalfImages && formatless.empty() && paddedWrites.empty()) return {};
++    // DXC left function-local copies of image handles in the FP8 prepass.
++    // Vulkan forbids these stores. Remove only the locals that are never read
++    // or passed to another instruction.
++    std::unordered_set<uint32_t> deadLocalImages;
++    if (driverCompatibility) {
++        for (const auto& i : instructions) {
++            if (i.op() != Op::OpVariable || i.words[3] != uint32_t(spv::StorageClass::Function) ||
++                !types.contains(i.type)) continue;
++            const auto& pointer = *types.at(i.type);
++            if (pointer.op() == Op::OpTypePointer && types.contains(pointer.words[3]) &&
++                types.at(pointer.words[3])->op() == Op::OpTypeImage)
++                deadLocalImages.insert(i.result);
++        }
++        for (const auto& i : instructions) {
++            for (auto offset : i.references) {
++                if (i.op() == Op::OpStore && offset == 1) continue;
++                deadLocalImages.erase(i.words[offset]);
++            }
++        }
++    }
++    if (!hasHalfImages && formatless.empty() && paddedWrites.empty() &&
++        !matrixConversions && deadLocalImages.empty()) return {};
+ 
+     // Keep generated IDs below SPIR-V's maximum bound and guard hostile input overflow.
+     uint32_t next = code[3];
+@@ -219,6 +252,18 @@ ImageRewrite rewriteHalfImageTypes(std::span<const uint32_t> code, bool driverCo
+     for (auto& i : instructions) {
+         for (auto offset : i.references) i.words[offset] = resolve(i.words[offset]);
+         if (aliases.contains(i.result)) continue;
++        if (deadLocalImages.contains(i.result) ||
++            (i.op() == Op::OpStore && deadLocalImages.contains(i.words[1]))) continue;
++        if (matrixConversions && i.op() == Op::OpExtension &&
++            std::strcmp(reinterpret_cast<const char*>(i.words.data() + 1), "SPV_NV_cooperative_matrix2") == 0) {
++            constexpr char extension[] = "SPV_EXT_cooperative_matrix_maintenance1";
++            const size_t offset = output.words.size();
++            const uint32_t wordCount = 1 + (sizeof(extension) + 3) / 4;
++            output.words.resize(offset + wordCount);
++            output.words[offset] = (wordCount << 16) | uint32_t(Op::OpExtension);
++            std::memcpy(output.words.data() + offset + 1, extension, sizeof(extension));
++            continue;
++        }
+         if (i.op() == Op::OpTypeImage && !floatAdded) {
+             emit(output.words, Op::OpTypeFloat, {full, 32});
+             floatAdded = true;
+diff --git a/tools/ffxasync.cpp b/tools/ffxasync.cpp
+index 4596a79..432b63c 100644
+--- a/tools/ffxasync.cpp
++++ b/tools/ffxasync.cpp
+@@ -16,6 +16,7 @@
+ //            [--output rgba16f|rgba8|r11g11b10]   the output image's format (rgba16f: an HDR pipeline's; FSR 4's last pass
+ //                                                  costs more with it on RADV unless FSR's own images are linear)
+ #include "ffx_vk_linux.h"
++#include "fsr4_vulkan_features.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -399,6 +400,8 @@ int main(int argc, char** argv) {
+         VkPhysicalDeviceCoherentMemoryFeaturesAMD coherent{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD};
+         if (has(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) extensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME), derivatives.pNext = f13.pNext, f13.pNext = &derivatives;
+         if (has(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME)) extensions.push_back(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME), coherent.pNext = f13.pNext, f13.pNext = &coherent;
++        Fsr4VulkanFeatures fp8;
++        fp8.append(f13, extensions, has);
+         vkGetPhysicalDeviceFeatures2(b.gpu, &feats);
+         feats.features.robustBufferAccess = VK_FALSE;
+         const float priority = 1.0f;
+@@ -450,7 +453,12 @@ int main(int argc, char** argv) {
+         up.maxRenderSize = {b.renderW, b.renderH};
+         up.maxUpscaleSize = {outW, outH};
+         if (ffxCreateContext(&b.context, &up.header, nullptr) != FFX_API_RETURN_OK) throw std::runtime_error("ffxCreateContext");
+-        std::printf("%s; FSR %s; %ux%u -> %ux%u; queue families %u (graphics) and %u (compute only)\n", props.deviceName, chosenName,
++        ffxQueryGetProviderVersion active{};
++        active.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
++        if (ffxQuery(&b.context, &active.header) != FFX_API_RETURN_OK || active.versionId != chosen)
++            throw std::runtime_error("FSR context did not select the requested provider");
++        std::printf("%s; FSR %s (requested %s, active ID %016llx); %ux%u -> %ux%u; queue families %u (graphics) and %u (compute only)\n",
++                    props.deviceName, active.versionName, chosenName, (unsigned long long)active.versionId,
+                     b.renderW, b.renderH, outW, outH, b.graphicsFamily, b.computeFamily);
+ 
+         // images (both slots), command buffers, semaphores, the load pipeline
+diff --git a/tools/ffxquery.cpp b/tools/ffxquery.cpp
+index 8266d04..b574f89 100644
+--- a/tools/ffxquery.cpp
++++ b/tools/ffxquery.cpp
+@@ -1,5 +1,6 @@
+ // Exercise the native SDK/provider path, optionally recording and checking a real upscale.
+ #include "ffx_vk_linux.h"
++#include "fsr4_vulkan_features.h"
+ #include "upscale_smoke.h"
+ 
+ #include <atomic>
+@@ -131,7 +132,14 @@ int main(int argc, char** argv) {
+         extensions.push_back(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
+         coherent.pNext = f13.pNext; f13.pNext = &coherent;
+     }
++    Fsr4VulkanFeatures fp8;
++    fp8.append(f13, extensions, supports);
+     vkGetPhysicalDeviceFeatures2(gpu, &feats);
++    std::printf("features: float16=%u int8=%u dot=%u subgroupSizeControl=%u storageRead/WriteWithoutFormat=%u/%u derivativesLinear=%u cooperativeMatrix=%u matrixConversions=%u float8=%u float8Matrix=%u\n",
++        f12.shaderFloat16, f12.shaderInt8, f13.shaderIntegerDotProduct, f13.subgroupSizeControl,
++        feats.features.shaderStorageImageReadWithoutFormat, feats.features.shaderStorageImageWriteWithoutFormat,
++        derivatives.computeDerivativeGroupLinear, fp8.matrix.cooperativeMatrix,
++        fp8.conversions.cooperativeMatrixConversions, fp8.float8.shaderFloat8, fp8.float8.shaderFloat8CooperativeMatrix);
+     float priority = 1;
+     VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+     q.queueFamilyIndex = family; q.queueCount = 1; q.pQueuePriorities = &priority;
+@@ -163,9 +171,9 @@ int main(int argc, char** argv) {
+     uint64_t fsr4 = 0;
+     for (uint64_t i = 0; i < count; ++i) {
+         std::printf("  %016llx %s\n", (unsigned long long)ids[i], names[i] ? names[i] : "?");
+-        if (names[i] && names[i][0] == '4' && names[i][1] == '.') fsr4 = ids[i];
++        if (ids[i] == 0xf5a5ca1e01001002) fsr4 = ids[i];
+     }
+-    if (requireFsr4 && !fsr4) { std::fprintf(stderr, "FSR 4 required but unavailable; refusing fallback\n"); return 1; }
++    if (requireFsr4 && !fsr4) { std::fprintf(stderr, "FSR 4.1.2 required but unavailable; refusing fallback\n"); return 1; }
+     ffxCreateContextDescUpscaleVersion version{};
+     version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+     version.version = FFX_UPSCALER_VERSION;
+diff --git a/tools/fsr4_vulkan_features.h b/tools/fsr4_vulkan_features.h
+new file mode 100644
+index 0000000..89a6f0c
+--- /dev/null
++++ b/tools/fsr4_vulkan_features.h
+@@ -0,0 +1,29 @@
++#pragma once
++
++#include <vulkan/vulkan.h>
++#include <vector>
++
++struct Fsr4VulkanFeatures {
++    VkPhysicalDeviceCooperativeMatrixFeaturesKHR matrix{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
++    VkPhysicalDeviceCooperativeMatrixMaintenance1FeaturesEXT conversions{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_MAINTENANCE_1_FEATURES_EXT};
++    VkPhysicalDeviceShaderFloat8FeaturesEXT float8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
++
++    template <typename SupportsExtension>
++    void append(VkPhysicalDeviceVulkan13Features& core, std::vector<const char*>& extensions,
++                SupportsExtension supports) {
++        if (!supports(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) return;
++        extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
++        matrix.pNext = core.pNext;
++        core.pNext = &matrix;
++        if (supports(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME)) {
++            extensions.push_back(VK_EXT_COOPERATIVE_MATRIX_MAINTENANCE_1_EXTENSION_NAME);
++            conversions.pNext = core.pNext;
++            core.pNext = &conversions;
++        }
++        if (supports(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME)) {
++            extensions.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
++            float8.pNext = core.pNext;
++            core.pNext = &float8;
++        }
++    }
++};
+diff --git a/tools/upscale_smoke.cpp b/tools/upscale_smoke.cpp
+index 7d4456b..f9d7be6 100644
+--- a/tools/upscale_smoke.cpp
++++ b/tools/upscale_smoke.cpp
+@@ -42,6 +42,7 @@ struct Smoke {
+     VkCommandPool pool = VK_NULL_HANDLE;
+     VkCommandBuffer command = VK_NULL_HANDLE;
+     VkQueue queue = VK_NULL_HANDLE;
++    VkQueryPool timing = VK_NULL_HANDLE;
+ 
+     Smoke(VkDevice d, VkPhysicalDevice p) : device(d), physicalDevice(p) {
+         vkGetPhysicalDeviceMemoryProperties(p, &memoryProperties);
+@@ -49,6 +50,7 @@ struct Smoke {
+     ~Smoke() {
+         // Includes early failures after a successful submit.
+         vkDeviceWaitIdle(device);
++        if (timing) vkDestroyQueryPool(device, timing, nullptr);
+         if (pool) vkDestroyCommandPool(device, pool, nullptr);
+         for (auto& image : images) {
+             if (image.image) vkDestroyImage(device, image.image, nullptr);
+@@ -211,6 +213,19 @@ bool upscaleSmoke(VkDevice device, VkPhysicalDevice physicalDevice, uint32_t que
+         commands.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+         commands.commandBufferCount = 1;
+         checked(vkAllocateCommandBuffers(device, &commands, &smoke.command), "vkAllocateCommandBuffers");
++        uint32_t familyCount = 0;
++        vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, nullptr);
++        std::vector<VkQueueFamilyProperties> families(familyCount);
++        vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, families.data());
++        const auto timestampBits = families.at(queueFamily).timestampValidBits;
++        VkPhysicalDeviceProperties deviceProperties{};
++        vkGetPhysicalDeviceProperties(physicalDevice, &deviceProperties);
++        if (timestampBits) {
++            VkQueryPoolCreateInfo timing{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
++            timing.queryType = VK_QUERY_TYPE_TIMESTAMP;
++            timing.queryCount = 2;
++            checked(vkCreateQueryPool(device, &timing, nullptr, &smoke.timing), "vkCreateQueryPool");
++        }
+         const auto inputUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+         smoke.image(0, VK_FORMAT_R32G32B32A32_SFLOAT, renderWidth, renderHeight, inputUsage);
+         smoke.image(1, VK_FORMAT_R32_SFLOAT, renderWidth, renderHeight, inputUsage);
+@@ -252,7 +267,7 @@ bool upscaleSmoke(VkDevice device, VkPhysicalDevice physicalDevice, uint32_t que
+         smoke.transition(3, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                          VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+         smoke.submit();
+-        for (uint32_t frame = 0; frame != 3; ++frame) {
++        auto runFrame = [&](uint32_t frame, bool reset) {
+             smoke.begin();
+             VkMemoryBarrier history{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+             history.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+@@ -271,35 +286,64 @@ bool upscaleSmoke(VkDevice device, VkPhysicalDevice physicalDevice, uint32_t que
+             dispatch.motionVectorScale = {float(renderWidth), float(renderHeight)};
+             dispatch.frameTimeDelta = 1000.0f / 60.0f;
+             dispatch.preExposure = 1.0f;
+-            dispatch.reset = frame == 0;
++            dispatch.reset = reset;
+             dispatch.cameraNear = 0.1f;
+             dispatch.cameraFar = 100.0f;
+             dispatch.cameraFovAngleVertical = 1.04719755f;
+             dispatch.viewSpaceToMetersFactor = 1.0f;
++            if (smoke.timing) {
++                vkCmdResetQueryPool(smoke.command, smoke.timing, 0, 2);
++                vkCmdWriteTimestamp(smoke.command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, smoke.timing, 0);
++            }
+             const ffxReturnCode_t result = ffxDispatch(context, &dispatch.header);
+             if (result != FFX_API_RETURN_OK) throw std::runtime_error("ffxDispatch frame " + std::to_string(frame) + ": " + std::to_string(result));
++            if (smoke.timing) vkCmdWriteTimestamp(smoke.command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, smoke.timing, 1);
+             smoke.submit();
++            std::printf("dispatch frame %u reset=%d: %u, %ux%u -> %ux%u",
++                frame, reset, result, renderWidth, renderHeight, outputWidth, outputHeight);
++            if (smoke.timing) {
++                uint64_t ticks[2]{};
++                checked(vkGetQueryPoolResults(device, smoke.timing, 0, 2, sizeof(ticks), ticks,
++                    sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
++                const uint64_t mask = UINT64_MAX >> (64 - timestampBits);
++                const auto elapsed = (ticks[1] - ticks[0]) & mask;
++                std::printf(", GPU %.3f ms", double(elapsed) * deviceProperties.limits.timestampPeriod / 1e6);
++            }
++            std::printf("\n");
++        };
++        auto readback = [&] {
++            smoke.begin();
++            smoke.transition(3, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                             VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++            copy.imageExtent = {outputWidth, outputHeight, 1};
++            vkCmdCopyImageToBuffer(smoke.command, smoke.images[3].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                                   smoke.buffers[1].buffer, 1, &copy);
++            smoke.transition(3, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
++                             VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
++            VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
++            host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++            host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++            host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            host.buffer = smoke.buffers[1].buffer;
++            host.size = VK_WHOLE_SIZE;
++            vkCmdPipelineBarrier(smoke.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0, nullptr);
++            smoke.submit();
++            checked(vkMapMemory(device, smoke.buffers[1].memory, 0, smoke.buffers[1].size, 0, &mapped), "vkMapMemory(readback)");
++            std::vector<uint16_t> pixels(size_t(outputWidth) * outputHeight * 4);
++            std::memcpy(pixels.data(), mapped, pixels.size() * sizeof(uint16_t));
++            vkUnmapMemory(device, smoke.buffers[1].memory);
++            return pixels;
++        };
++        for (uint32_t frame = 0; frame < 3; ++frame) {
++            runFrame(frame, frame == 0);
+         }
+-        smoke.begin();
+-        smoke.transition(3, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+-        copy.imageExtent = {outputWidth, outputHeight, 1};
+-        vkCmdCopyImageToBuffer(smoke.command, smoke.images[3].image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+-                               smoke.buffers[1].buffer, 1, &copy);
+-        VkBufferMemoryBarrier host{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+-        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+-        host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+-        host.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+-        host.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+-        host.buffer = smoke.buffers[1].buffer;
+-        host.size = VK_WHOLE_SIZE;
+-        vkCmdPipelineBarrier(smoke.command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &host, 0, nullptr);
+-        smoke.submit();
+-        checked(vkMapMemory(device, smoke.buffers[1].memory, 0, smoke.buffers[1].size, 0, &mapped), "vkMapMemory(readback)");
+-        std::vector<uint16_t> pixels(size_t(outputWidth) * outputHeight * 4);
+-        std::memcpy(pixels.data(), mapped, pixels.size() * sizeof(uint16_t));
+-        vkUnmapMemory(device, smoke.buffers[1].memory);
+-        return checkOutput(pixels, outputPath);
++        const auto accumulated = readback();
++        runFrame(3, true);
++        const auto reset = readback();
++        if (accumulated == reset) throw std::runtime_error("reset did not change the accumulated output");
++        std::printf("history check: same inputs produced distinct accumulated and reset frames\n");
++        return checkOutput(accumulated, outputPath) && checkOutput(reset, nullptr);
+     } catch (const std::exception& error) {
+         std::fprintf(stderr, "upscale smoke: %s\n", error.what());
+         return false;

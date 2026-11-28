@@ -1,0 +1,11 @@
+{
+  "file_format_version": "1.2.0",
+  "layer": {
+    "name": "VK_LAYER_FFX_fsr4_features",
+    "type": "GLOBAL",
+    "library_path": "./libffx_fsr4_features.so",
+    "api_version": "1.3.0",
+    "implementation_version": "1",
+    "description": "Enable Vulkan device features for the AMD FSR 4.1.2 FP8 upscaler"
+  }
+}

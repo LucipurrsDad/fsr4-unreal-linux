@@ -29,6 +29,7 @@ public class FFXFSRTemporalUpscaling : ModuleRules
 	{
 		PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
         bTreatAsEngineModule = true;
+		PrivateIncludePaths.Add(EngineDirectory + "/Source/Runtime/Renderer/Private");
 
 		PublicDependencyModuleNames.AddRange(
 			new string[]
@@ -51,6 +52,7 @@ public class FFXFSRTemporalUpscaling : ModuleRules
 				"Landscape",
 				"CoreUObject",
 				"FFXFSRApi",
+				"FFXVulkanBackend",
 				"FFXFSRSettings"
 			}
         );

@@ -47,8 +47,6 @@ public class FFXFSRSettings : ModuleRules
 				"CoreUObject",
 				"EngineSettings",
 				"DeveloperSettings",
-				"FFXFrameInterpolationApi",
-				"FFXOpticalFlowApi",
 				"FFXFSRApi",
 				"FFXShared"
 			}
