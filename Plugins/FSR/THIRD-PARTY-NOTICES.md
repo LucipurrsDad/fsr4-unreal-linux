@@ -2,9 +2,9 @@
 
 ## AMD FSR SDK v2.4.0
 
-The [official AMD FSR SDK v2.4.0 license](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md) explicitly lists the original signed `amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`, and `amd_fidelityfx_framegeneration_vk.dll` under its MIT-style exception. The exception permits modification, redistribution, and commercial use, subject to including the copyright and permission notices in all copies or substantial portions. AMD's default SDK terms apply to files outside the listed exception.
+The [official AMD FSR SDK v2.4.0 license](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/v2.4.0/Kits/FidelityFX/docs/license.md) lists the original signed `amd_fidelityfx_loader_vk.dll`, `amd_fidelityfx_upscaler_vk.dll`, `amd_fidelityfx_loader_dx12.dll`, and `amd_fidelityfx_upscaler_dx12.dll` under its MIT-style exception. The exception permits modification, redistribution, and commercial use, subject to including the copyright and permission notices in all copies or substantial portions. AMD's default SDK terms apply to files outside the listed exception.
 
-This temporal-upscaling release ships the first two DLLs, byte-for-byte from the SDK's `Kits/FidelityFX/signedbin` directory. Frame generation is not included. The distributed SDK source files are also in the exception list. See the [full SDK license](Source/fidelityfx-sdk/Kits/FidelityFX/docs/license.md), the [upstream SDK third-party notice](AMD-SDK-3RDPARTY.md), and [SHA-256 checksums](SDK-SHA256SUMS) for the redistributed DLLs.
+The DLLs are byte-for-byte copies from the SDK's `Kits/FidelityFX/signedbin` directory. Linux ships the Vulkan pair; Win64 uses the same Vulkan pair and the DirectX 12 pair. The distributed SDK source files are also in the exception list. See the [full SDK license](Source/fidelityfx-sdk/Kits/FidelityFX/docs/license.md), the [upstream SDK third-party notice](AMD-SDK-3RDPARTY.md), and the [Linux](SDK-SHA256SUMS) or [Win64](SDK-Win64-SHA256SUMS) checksums.
 
 ## AMD FSR Unreal Engine plugin
 

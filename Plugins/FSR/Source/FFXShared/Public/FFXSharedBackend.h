@@ -65,10 +65,51 @@ struct FFXSharedAllocCallbacks
 
 class FRDGBuilder;
 
+struct FFXUpscaleProvider
+{
+	uint64 Id = 0;
+	FString Version;
+};
+
+struct FFXUpscaleProviders
+{
+	FFXUpscaleProvider ML;
+	FFXUpscaleProvider Compute;
+	FString MLStatus;
+	bool bMLRuntimeError = false; // Missing/broken runtime is not hardware incompatibility.
+
+	const FFXUpscaleProvider& Find(uint64 Id) const { return ML.Id == Id ? ML : Compute; }
+};
+
+// A backend supplies the native device descriptor and resource/command-list
+// mapping. All backends enumerate, pin and verify providers the same way.
+struct FFXSHARED_API FFXUpscaleApi
+{
+	bool Bind(const FString& Path, FString& OutError);
+#if PLATFORM_WINDOWS
+	bool BindWindowsSDK(const FString& Directory, const TCHAR* Backend, FString& OutError);
+#endif
+	bool Enumerate(void* Device, bool bAllowML, FString& OutError);
+	ffxReturnCode_t CreateUpscale(ffxContext* Context, const ffxCreateContextDescHeader* Header,
+		ffxCreateContextDescHeader& Backend, uint64 ProviderId) const;
+
+	void* Library = nullptr;
+	FFXUpscaleProviders Providers;
+	decltype(&::ffxCreateContext) Create = nullptr;
+	decltype(&::ffxDestroyContext) Destroy = nullptr;
+	decltype(&::ffxConfigure) Configure = nullptr;
+	decltype(&::ffxQuery) Query = nullptr;
+	decltype(&::ffxDispatch) Dispatch = nullptr;
+};
+
 class IFFXSharedBackend
 {
 public:
-	virtual ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader* desc) = 0;
+	virtual ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader* desc)
+	{
+		// Preserve the original explicit ML request for low-level C++ callers.
+		return ffxCreateContext(context, desc, GetProviders().ML.Id);
+	}
 	virtual ffxReturnCode_t ffxDestroyContext(ffxContext* context) = 0;
 	virtual ffxReturnCode_t ffxConfigure(ffxContext* context, const ffxConfigureDescHeader* desc) = 0;
 	virtual ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* desc) = 0;
@@ -78,6 +119,9 @@ public:
 	virtual FfxApiResource GetNativeResource(FRHITexture* Texture, FfxApiResourceState State) = 0;
 	virtual FfxCommandList GetNativeCommandBuffer(FRHICommandListImmediate& RHICmdList, FRHITexture* Texture) = 0;
 	virtual void Flush(FRHITexture* Tex, FRHICommandListImmediate& RHICmdList) = 0;
+
+	virtual const FFXUpscaleProviders& GetProviders() const = 0;
+	virtual ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader* desc, uint64 ProviderId) = 0;
 
 #if UE_VERSION_OLDER_THAN(5, 0, 0)
 	static FRDGBuilder* GetGraphBuilder() { return GraphBuilder; }

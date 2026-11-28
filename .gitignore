@@ -13,4 +13,8 @@
 /Plugins/FSR/Binaries/ThirdParty/Linux/*
 !/Plugins/FSR/Binaries/ThirdParty/Linux/amd_fidelityfx_loader_vk.dll
 !/Plugins/FSR/Binaries/ThirdParty/Linux/amd_fidelityfx_upscaler_vk.dll
+!/Plugins/FSR/Binaries/ThirdParty/Win64/
+/Plugins/FSR/Binaries/ThirdParty/Win64/*
+!/Plugins/FSR/Binaries/ThirdParty/Win64/amd_fidelityfx_loader_dx12.dll
+!/Plugins/FSR/Binaries/ThirdParty/Win64/amd_fidelityfx_upscaler_dx12.dll
 /Plugins/*/Intermediate/

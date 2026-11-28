@@ -1,5 +1,33 @@
 # Session — 2026-11-28
 
+## Unified FSR upscaling
+
+- Version `4.1.2-unified.1` selects FSR 4.1.2 or an enumerated 3.1 compute
+  provider before context creation. Explicit modes never substitute another
+  provider. The selected SDK ID is pinned and verified, and gameplay code
+  can read the active dispatch through the runtime Blueprint/C++ library.
+- The project built in UE 5.6.1 Linux. The on-device provider exercise verified
+  Automatic → Compute → ML → Disabled → Automatic on the RX 9070 XT. With
+  `DISABLE_UE_FSR4_VULKAN_LAYER=1`, Automatic used 3.1.6 and the explicit ML
+  request reported unsupported device features while Unreal kept rendering.
+  Both runs checked the published runtime CVars and captured the test scene.
+- Linux `BuildPlugin` succeeded, and the resulting
+  `artifacts/FSR-4.1.2-unified.1-UE5.6.1-Linux-x86_64.zip` passed both provider
+  sequences from an independent extraction. Removing the layer manifest
+  from a test extraction produced an initialization diagnostic with no
+  provider swap. The archive contains no Win64 runtime files.
+- Each provider separately exercised all five quality modes, a camera cut,
+  reactive masks enabled, sharpened output and a 1600×900 capture. At 720p
+  Quality, warm dispatch samples were 0.31 ms (ML) and 0.18 ms (compute).
+  The stock Linux Vulkan RHI does not support engine-controlled dynamic
+  resolution, so that feature could not be runtime-tested locally.
+- Windows D3D12 and Vulkan use separate native signed SDK staging; Linux does
+  not link or stage the Win64 DirectX libraries. The installed UBT explicitly
+  rejected Win64 before compilation. Windows Vulkan is compute-only; no Win64
+  or additional GPU runtime coverage is claimed. Rider MCP was attached to a
+  separate project and did not provide diagnostics for this checkout.
+- Next: build/test on Windows UE 5.6.1 with its native SDK and validate other GPUs.
+
 ## Normal launch and runtime toggling
 
 - Both Scorched Mars crash reports stopped in `FFXVulkanBackend::Init()` at the fatal FP8 feature check, called by `FFXFSRTemporalUpscaler::Initialize()` and `FFXFSRViewExtension::SetupViewFamily()`. One draw was in PIE and the other was in the editor viewport. The failing sessions launched without the Vulkan layer, and the PIE crash still occurred with `r.FidelityFX.FI.Enabled=0`. No FSR context had been created.

@@ -50,6 +50,8 @@
 #include "FXRenderingUtils.h"
 #endif
 #include "FFXFSRSettings.h"
+#include "FFXFSRRuntimeLibrary.h"
+#include "Async/Async.h"
 #include "FFXRDGBuilder.h"
 
 #if UE_VERSION_AT_LEAST(5, 8, 0)
@@ -890,11 +892,21 @@ bool FFXFSRTemporalUpscaler::QueryCurrentlyUsedResources(IFFXSharedBackend* ApiA
 			Desc.header.pNext = nullptr;
 			Desc.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GET_RESOURCE_REQUIREMENTS;
 
-			if (ApiAccesor->ffxQuery(context, &Desc.header) == FFX_API_RETURN_OK)
+			const auto Result = ApiAccesor->ffxQuery(context, &Desc.header);
+			if (Result == FFX_API_RETURN_OK)
 			{
 				CurrentUsedResources = (Desc.required_resources | Desc.optional_resources);
 				return true;
 			}
+			if (Result == FFX_API_RETURN_PROVIDER_NO_SUPPORT_NEW_DESCTYPE)
+			{
+				// Older providers accept both masks but cannot report their
+				// resource requirements through the newer query.
+				CurrentUsedResources = FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK |
+					FFX_API_QUERY_RESOURCE_INPUT_TRANSPARENCYCOMPOSITION;
+				return true;
+			}
+			UE_LOG(LogFSR, Error, TEXT("FSR resource-requirements query failed (FFX result %u)."), Result);
 		}
 		return false;
 }
@@ -989,30 +1001,146 @@ FRDGBuilder* FFXFSRTemporalUpscaler::GetGraphBuilder()
 bool FFXFSRTemporalUpscaler::Initialize(FString& OutError)
 {
 	check(IsInGameThread());
-	if (IsApiSupported())
+	const TCHAR* BackendModule = nullptr;
+	if (GDynamicRHI && GDynamicRHI->GetInterfaceType() == ERHIInterfaceType::Vulkan)
 	{
-		return true;
+		BackendModule = TEXT("FFXVulkanBackend");
 	}
-	if (!GDynamicRHI || GDynamicRHI->GetInterfaceType() != ERHIInterfaceType::Vulkan)
+#if PLATFORM_WINDOWS
+	else if (GDynamicRHI && GDynamicRHI->GetInterfaceType() == ERHIInterfaceType::D3D12)
 	{
-		OutError = TEXT("Vulkan is required.");
+		BackendModule = TEXT("FFXD3D12Backend");
+	}
+#endif
+	if (!BackendModule)
+	{
+		OutError = TEXT("FSR is unavailable on the current rendering backend.");
 		return false;
 	}
-	auto& Backend = FModuleManager::LoadModuleChecked<IFFXSharedBackendModule>(TEXT("FFXVulkanBackend"));
-	IFFXSharedBackend* Candidate = Backend.GetBackend();
+	auto* Backend = FModuleManager::LoadModulePtr<IFFXSharedBackendModule>(BackendModule);
+	if (!Backend)
+	{
+		OutError = FString::Printf(TEXT("Could not load the %s module."), BackendModule);
+		return false;
+	}
+	IFFXSharedBackend* Candidate = Backend->GetBackend();
 	if (!Candidate->Init(OutError))
 	{
 		return false;
 	}
 
-	// The render thread can still be using the stock denoiser and checking
-	// ApiAccessor in the previous view family.
-	FlushRenderingCommands();
-	WrappedDenoiser = GScreenSpaceDenoiser ? GScreenSpaceDenoiser : IScreenSpaceDenoiser::GetDefaultDenoiser();
-	GScreenSpaceDenoiser = this;
 	ApiAccessor = Candidate;
-	OnChangeFFXFSREnabled(CVarEnableFSR.AsVariable());
 	return true;
+}
+
+void FFXFSRTemporalUpscaler::UpdateProvider()
+{
+	check(IsInGameThread());
+	const int32 ModeValue = CVarFSRRequestProvider.GetValueOnGameThread();
+	const bool bEnabled = CVarEnableFSR.GetValueOnGameThread() != 0;
+	if (bProviderProbeAttempted && LastProviderMode == ModeValue && bLastMasterEnabled == bEnabled)
+	{
+		return;
+	}
+	if (!bProviderProbeAttempted && GDynamicRHI)
+	{
+		bProviderProbeAttempted = true;
+		Initialize(ProviderProbeError);
+	}
+	LastProviderMode = ModeValue;
+	bLastMasterEnabled = bEnabled;
+
+	const auto Mode = static_cast<EFFXFSRProviderMode>(ModeValue);
+	FFFXFSRRuntimeInfo Info;
+	Info.RequestedProvider = Mode;
+	Info.Backend = GDynamicRHI ? FString(GDynamicRHI->GetName()) : FString();
+	Info.bCapabilitiesKnown = ApiAccessor != nullptr;
+	const FFXUpscaleProviders* Providers = ApiAccessor ? &ApiAccessor->GetProviders() : nullptr;
+	Info.bSupportsFSR412 = Providers && Providers->ML.Id;
+	Info.bSupportsFSR31 = Providers && Providers->Compute.Id;
+	Info.MLStatus = Providers ? Providers->MLStatus : ProviderProbeError;
+
+	const FFXUpscaleProvider* Selected = nullptr;
+	const bool bRequested = bEnabled && ModeValue != static_cast<int32>(EFFXFSRProviderMode::Disabled);
+	if (!bRequested)
+	{
+		Info.Status = TEXT("FSR is disabled.");
+	}
+	else if (!Providers)
+	{
+		Info.Status = ProviderProbeError.IsEmpty() ? Info.Status : ProviderProbeError;
+	}
+	else if (ModeValue == static_cast<int32>(EFFXFSRProviderMode::Automatic))
+	{
+		if (Info.bSupportsFSR412)
+		{
+			Selected = &Providers->ML;
+		}
+		else if (Providers->bMLRuntimeError)
+		{
+			Info.Status = Providers->MLStatus;
+		}
+		else if (Info.bSupportsFSR31)
+		{
+			Selected = &Providers->Compute;
+		}
+		else
+		{
+			Info.Status = TEXT("Neither FSR 4.1.2 nor FSR 3.1 is available on this device/backend.");
+		}
+	}
+	else if (ModeValue == static_cast<int32>(EFFXFSRProviderMode::FSR412))
+	{
+		Selected = Info.bSupportsFSR412 ? &Providers->ML : nullptr;
+		Info.Status = Providers->MLStatus;
+	}
+	else if (ModeValue == static_cast<int32>(EFFXFSRProviderMode::FSR31))
+	{
+		Selected = Info.bSupportsFSR31 ? &Providers->Compute : nullptr;
+		Info.Status = TEXT("The SDK did not enumerate an FSR 3.1 compute provider for this device/backend.");
+	}
+	else
+	{
+		Info.Status = FString::Printf(TEXT("Invalid FSR provider request %d; use 0, 1, 3 or 4."), ModeValue);
+	}
+
+	SelectedProviderId = Selected ? Selected->Id : 0;
+	if (Selected)
+	{
+		if (!WrappedDenoiser)
+		{
+			// Don't install the wrapper just to enumerate hardware while FSR
+			// is disabled. Previous view families may still use the stock one.
+			FlushRenderingCommands();
+			WrappedDenoiser = GScreenSpaceDenoiser ? GScreenSpaceDenoiser : IScreenSpaceDenoiser::GetDefaultDenoiser();
+			GScreenSpaceDenoiser = this;
+		}
+		Info.Status = FString::Printf(TEXT("Selected FSR %s on %s."), *Selected->Version, *Info.Backend);
+		if (Mode == EFFXFSRProviderMode::Automatic && !Info.bSupportsFSR412)
+		{
+			Info.Status += TEXT(" ");
+			Info.Status += Info.MLStatus;
+		}
+	}
+	if (bRequested && !Selected)
+	{
+		UE_LOG(LogFSR, Error, TEXT("FSR request rejected: %s"), *Info.Status);
+	}
+	else
+	{
+		UE_LOG(LogFSR, Display, TEXT("%s"), *Info.Status);
+	}
+
+	const uint64 Generation = PublishFFXFSRSelection(MoveTemp(Info));
+	ENQUEUE_RENDER_COMMAND(FFXFSRSelectProvider)([this, ProviderId = SelectedProviderId, Generation](FRHICommandListImmediate&)
+	{
+		++HistoryGeneration;
+		RenderProviderId = ProviderId;
+		RenderSelectionGeneration = Generation;
+		ResourceRequirementsProvider = 0;
+		CurrentUsedResources = 0;
+	});
+	OnChangeFFXFSREnabled(CVarEnableFSR.AsVariable());
 }
 
 #if UE_VERSION_AT_LEAST(5, 0, 0)
@@ -1546,16 +1674,12 @@ void FFXFSRTemporalUpscaler::AddPasses(
 			// We want to reuse FSR states rather than recreating them wherever possible as they allocate significant memory for their internal resources.
 			// The current custom history is the ideal, but the recently released states can be reused with a simple reset too when the engine cuts the history.
 			// This reduces the memory churn imposed by camera cuts.
-			int RequestedFSRProvider = CVarFSRRequestProvider.GetValueOnRenderThread();
-			if (RequestedFSRProvider != 0 && RequestedFSRProvider != 4)
-			{
-				UE_LOG(LogFSR, Fatal, TEXT("Requested FSR provider %d. This Linux plugin only supports AMD FSR 4.1.2."), RequestedFSRProvider);
-			}
+			const uint64 RequestedFSRProvider = RenderProviderId;
 
 			if (HasValidContext)
 			{
 				ffxCreateContextDescUpscale const& CurrentParams = CustomHistory->GetState()->Params;
-				if ((CustomHistory->GetState()->LastUsedFrame == GFrameCounterRenderThread) || (CurrentParams.maxRenderSize.width < Params.maxRenderSize.width) || (CurrentParams.maxRenderSize.height < Params.maxRenderSize.height) || (CurrentParams.maxUpscaleSize.width != Params.maxUpscaleSize.width) || (CurrentParams.maxUpscaleSize.height != Params.maxUpscaleSize.height) || (Params.flags != CurrentParams.flags) || (CustomHistory->GetState()->RequestedFSRProvider != RequestedFSRProvider))
+				if ((CustomHistory->GetState()->LastUsedFrame == GFrameCounterRenderThread) || (CurrentParams.maxRenderSize.width < Params.maxRenderSize.width) || (CurrentParams.maxRenderSize.height < Params.maxRenderSize.height) || (CurrentParams.maxUpscaleSize.width != Params.maxUpscaleSize.width) || (CurrentParams.maxUpscaleSize.height != Params.maxUpscaleSize.height) || (Params.flags != CurrentParams.flags) || (CustomHistory->GetState()->ProviderId != RequestedFSRProvider))
 				{
 					HasValidContext = false;
 				}
@@ -1577,7 +1701,7 @@ void FFXFSRTemporalUpscaler::AddPasses(
 						// These states can't be reused immediately but perhaps a future frame, otherwise we break split screen.
 						continue;
 					}
-					else if ((CurrentParams.maxRenderSize.width < Params.maxRenderSize.width) || (CurrentParams.maxRenderSize.height < Params.maxRenderSize.height) || (CurrentParams.maxUpscaleSize.width != Params.maxUpscaleSize.width) || (CurrentParams.maxUpscaleSize.height != Params.maxUpscaleSize.height) || (Params.flags != CurrentParams.flags) || (State->RequestedFSRProvider != RequestedFSRProvider))
+					else if ((CurrentParams.maxRenderSize.width < Params.maxRenderSize.width) || (CurrentParams.maxRenderSize.height < Params.maxRenderSize.height) || (CurrentParams.maxUpscaleSize.width != Params.maxUpscaleSize.width) || (CurrentParams.maxUpscaleSize.height != Params.maxUpscaleSize.height) || (Params.flags != CurrentParams.flags) || (State->ProviderId != RequestedFSRProvider))
 					{
 						// States that can't be trivially reused need to just be released to save memory.
 						if (State->PollActivity())
@@ -1651,18 +1775,23 @@ void FFXFSRTemporalUpscaler::AddPasses(
 			if (!HasValidContext)
 			{
 				ffxCreateContextDescUpscaleVersion upscaleVersion = {};
-				FSRState->RequestedFSRProvider = RequestedFSRProvider;
+				FSRState->ProviderId = RequestedFSRProvider;
 				upscaleVersion.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
 				upscaleVersion.version = FFX_UPSCALER_VERSION;
 				Params.header.pNext = &upscaleVersion.header;
-				const ffxReturnCode_t ErrorCode = ApiAccessor->ffxCreateContext(&FSRState->Fsr, &Params.header);
+				const ffxReturnCode_t ErrorCode = ApiAccessor->ffxCreateContext(&FSRState->Fsr, &Params.header, RequestedFSRProvider);
 				if (ErrorCode != FFX_API_RETURN_OK)
 				{
-					UE_LOG(LogFSR, Fatal, TEXT("Unable to create AMD FSR 4.1.2 context (FFX result %u)"), ErrorCode);
+					UE_LOG(LogFSR, Fatal, TEXT("Unable to create AMD FSR %s context (FFX result %u)"),
+						*ApiAccessor->GetProviders().Find(RequestedFSRProvider).Version, ErrorCode);
 				}
 				Params.header.pNext = nullptr;
 				FSRState->Params = Params;
+			}
+			if (!HasValidContext || ResourceRequirementsProvider != RequestedFSRProvider)
+			{
 				QueryCurrentlyUsedResources(ApiAccessor, &FSRState->Fsr);
+				ResourceRequirementsProvider = RequestedFSRProvider;
 			}
 		}
 
@@ -1772,7 +1901,7 @@ void FFXFSRTemporalUpscaler::AddPasses(
 
 		auto* ApiAccess = ApiAccessor;
 
-		GraphBuilder.AddPass(RDG_EVENT_NAME("FidelityFX-FSR"), PassParameters, ERDGPassFlags::Compute | ERDGPassFlags::Raster | ERDGPassFlags::SkipRenderPass, [ApiAccess, PassParameters, PrevCustomHistory, FsrDispatchParamsPtr, FSRState](FRHICommandListImmediate& RHICmdList)
+		GraphBuilder.AddPass(RDG_EVENT_NAME("FidelityFX-FSR"), PassParameters, ERDGPassFlags::Compute | ERDGPassFlags::Raster | ERDGPassFlags::SkipRenderPass, [ApiAccess, PassParameters, PrevCustomHistory, FsrDispatchParamsPtr, FSRState, Generation = RenderSelectionGeneration](FRHICommandListImmediate& RHICmdList)
 		{
 			//----------------------------------------------------------
 			// Organize Inputs (Part 2)
@@ -1864,13 +1993,22 @@ void FFXFSRTemporalUpscaler::AddPasses(
 				// Dispatch FSR
 				//   Push the FSR algorithm directly onto the underlying graphics APIs command list.
 				//-------------------------------------------------------------------------------------
-				RHICmdList.EnqueueLambda([FSRState, DispatchParams, ApiAccess, Texture, Fence](FRHICommandListImmediate& cmd) mutable
+				RHICmdList.EnqueueLambda([FSRState, DispatchParams, ApiAccess, Texture, Fence, Generation](FRHICommandListImmediate& cmd) mutable
 				{
 					DispatchParams.commandList = ApiAccess->GetNativeCommandBuffer(cmd, Texture);
 					const ffxReturnCode_t Code = ApiAccess->ffxDispatch(&FSRState->Fsr, &DispatchParams.header, Fence);
 					if (Code != FFX_API_RETURN_OK)
 					{
-						UE_LOG(LogFSR, Fatal, TEXT("AMD FSR 4.1.2 dispatch failed (FFX result %u)"), Code);
+						UE_LOG(LogFSR, Fatal, TEXT("AMD FSR %s dispatch failed (FFX result %u)"),
+							*ApiAccess->GetProviders().Find(FSRState->ProviderId).Version, Code);
+					}
+					if (FSRState->ReportedSelection != Generation)
+					{
+						FSRState->ReportedSelection = Generation;
+						AsyncTask(ENamedThreads::GameThread, [Generation, Version = ApiAccess->GetProviders().Find(FSRState->ProviderId).Version]()
+						{
+							ReportFFXFSRDispatch(Generation, Version);
+						});
 					}
 					
 					cmd.WriteGPUFence(Fence);

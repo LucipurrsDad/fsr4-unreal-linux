@@ -57,6 +57,11 @@ public class FFXFSRTemporalUpscaling : ModuleRules
 			}
         );
 
+		if (Target.Platform == UnrealTargetPlatform.Win64)
+		{
+			PrivateDependencyModuleNames.Add("FFXD3D12Backend");
+		}
+
 		PrecompileForTargets = PrecompileTargetsType.Any;
 	}
 }

@@ -33,6 +33,7 @@ private:
 	UPROPERTY() TObjectPtr<ACameraActor> Camera;
 	FString CapturePath;
 	bool bExercise = false;
+	bool bProviderExercise = false;
 	int32 Frame = 0;
 	float Time = 0.0f;
 };

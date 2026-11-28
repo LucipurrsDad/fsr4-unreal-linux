@@ -69,7 +69,7 @@ public:
 	FFXFSRTemporalUpscaler();
 	virtual ~FFXFSRTemporalUpscaler();
 
-	bool Initialize(FString& OutError);
+	void UpdateProvider();
 
 	const TCHAR* GetDebugName() const override;
 
@@ -234,10 +234,11 @@ public:
 
 	inline bool IsApiSupported() const
 	{
-		return ApiAccessor != nullptr;
+		return IsInGameThread() ? SelectedProviderId != 0 : RenderProviderId != 0;
 	}
 
 private:
+	bool Initialize(FString& OutError);
 	void SaveScreenPercentage();
 	void UpdateScreenPercentage();
 	void RestoreScreenPercentage();
@@ -278,6 +279,14 @@ private:
 	float SavedScreenPercentage = 0.0f;
 	EConsoleVariableFlags SavedScreenPercentageSetByFlags = ECVF_SetByConstructor;
 	uint64 HistoryGeneration = 0; // Render thread
+	uint64 SelectedProviderId = 0; // Game thread
+	uint64 RenderProviderId = 0; // Render thread
+	uint64 RenderSelectionGeneration = 0; // Render thread
+	mutable uint64 ResourceRequirementsProvider = 0; // Render thread
+	int32 LastProviderMode = INDEX_NONE;
+	bool bLastMasterEnabled = false;
+	bool bProviderProbeAttempted = false;
+	FString ProviderProbeError;
 #if UE_VERSION_AT_LEAST(5, 2, 0)
 	mutable TRefCountPtr<IPooledRenderTarget> ReactiveExtractedTexture;
 	mutable TRefCountPtr<IPooledRenderTarget> CompositeExtractedTexture;

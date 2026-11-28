@@ -43,6 +43,15 @@ enum class EFFXFSRQualityMode : int32
 	UltraPerformance UMETA(DisplayName = "Ultra Performance"),
 };
 
+UENUM(BlueprintType)
+enum class EFFXFSRProviderMode : uint8
+{
+	Automatic = 0 UMETA(DisplayName = "Automatic"),
+	Disabled = 1 UMETA(DisplayName = "Disabled"),
+	FSR31 = 3 UMETA(DisplayName = "FSR 3.1"),
+	FSR412 = 4 UMETA(DisplayName = "FSR 4.1.2"),
+};
+
 //-------------------------------------------------------------------------------------
 // The support texture formats for the FSR Upscaling history data.
 //-------------------------------------------------------------------------------------
@@ -143,6 +152,9 @@ public:
 public:
 	UPROPERTY(Config, EditAnywhere, Category = "General Settings", meta = (ConsoleVariable = "r.FidelityFX.FSR.Enabled", DisplayName = "Enabled"))
 		bool bEnabled;
+
+	UPROPERTY(Config, EditAnywhere, Category = "General Settings", meta = (ConsoleVariable = "r.FidelityFX.FSR.RequestProvider", DisplayName = "Upscaling Provider"))
+		EFFXFSRProviderMode ProviderMode = EFFXFSRProviderMode::Automatic;
 
 	UPROPERTY(Config, EditAnywhere, Category = "General Settings", meta = (ConsoleVariable = "r.FidelityFX.FSR.AutoExposure", DisplayName = "Auto Exposure", ToolTip = "Enable to use FSR's own auto-exposure, otherwise the engine's auto-exposure value is used."))
 		bool bAutoExposure;

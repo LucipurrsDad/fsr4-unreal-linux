@@ -335,8 +335,8 @@ TAutoConsoleVariable<float> CVarFSRMinDisocclutionAccumulation(
 
 TAutoConsoleVariable<int32> CVarFSRRequestProvider(
 	TEXT("r.FidelityFX.FSR.RequestProvider"),
-	4,
-	TEXT("Requests the Vulkan FSR provider. 0 (default selection) and 4 both require FSR 4.1.2 on Linux."),
+	0,
+	TEXT("FSR provider: 0 Automatic, 1 Disabled, 3 FSR 3.1 compute, 4 FSR 4.1.2 ML."),
 	ECVF_RenderThreadSafe
 );
 

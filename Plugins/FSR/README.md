@@ -1,11 +1,15 @@
-# AMD FSR 4.1.2 for UE 5.6.1 on Linux
+# Unified FSR upscaling for Unreal Engine 5.6.1
 
-This community port provides temporal upscaling for x86-64 Linux, AMD RDNA 4 and Vulkan SM6. It was tested on Radeon RX 9070 XT with Mesa RADV 26.3.1. The Linux bridge uses the original signed AMD SDK 2.4.0 Vulkan loader and upscaler from this package.
+Place `FSR` in `YourProject/Plugins/`, enable **FSR**, and use temporal AA or TSR with temporal upsampling enabled. The Linux release uses native Vulkan SM6 and activates its local Vulkan ML feature layer before the device is created. Adjust settings under **Project Settings → Plugins → FSR Upscaling**.
 
-1. Place this `FSR` folder under `YourProject/Plugins/`, so the descriptor is `YourProject/Plugins/FSR/FSR.uplugin`. Enable **FSR** in the project's Plugins settings.
-2. Use Vulkan SM6 (`SF_VULKAN_SM6`), temporal AA or TSR, and temporal upsampling.
-3. Launch Unreal normally from the desktop or IDE. The plugin discovers its bundled Vulkan layer before device creation; it also works when launching a staged game directly.
+| Backend | Eligible providers | Verification |
+| --- | --- | --- |
+| Linux Vulkan SM6 | FSR 4.1.2 or FSR 3.1.6 | Both runtime-tested on RX 9070 XT / RADV 26.3.1, including compute with the ML layer disabled. |
+| Win64 DirectX 12 | FSR 4.1.2 or FSR 3.1, if enumerated by the SDK | Implementation and staging included; compilation and runtime unverified. |
+| Win64 Vulkan | FSR 3.1, if enumerated by the SDK | Implementation and staging included; compilation and runtime unverified. |
 
-Use **Project Settings → Plugins → FSR Upscaling** or the `r.FidelityFX.FSR.*` console variables. Enable **Enabled in Editor Viewport** for FSR in the regular editor viewport as well as Play in Editor. A running upscaler reports `Active provider: AMD FSR 4.1.2` in the log. If FP8 features were not enabled at startup, the plugin logs an explicit error and rejects the enable request. There are no frame-generation or D3D12 controls.
+`r.FidelityFX.FSR.RequestProvider`: **0** Automatic, **4** FSR 4.1.2 ML, **3** FSR 3.1 compute, **1** Disabled. The existing `r.FidelityFX.FSR.Enabled` master switch still applies. Automatic uses compute when the device or backend cannot support ML; unexpected runtime errors remain errors. Explicit modes never substitute a different FSR provider. No NVIDIA or Intel GPU was available for validation.
 
-The prebuilt Linux bridge uses the build distro's system libraries. Run `ldd Binaries/ThirdParty/Linux/libffx_vk_linux.so` to check dependencies. If the loader reports a missing library or ABI version, rebuild the native runtime on your target distro with `Native/prepare.sh` from the port's source repository and replace the generated runtime files. See [third-party notices and licensing](THIRD-PARTY-NOTICES.md).
+Use `r.FidelityFX.FSR.QualityMode` (0–4) and `r.FidelityFX.FSR.Sharpness` (0–1) to tune upscaling. `r.FidelityFX.FSR.EnabledInEditorViewport=1` enables FSR outside Play in Editor. `UFFXFSRRuntimeLibrary` exposes **Get FSR Runtime Info** and **Set FSR Provider Mode** to C++ and Blueprint. The output log and read-only CVars `r.FidelityFX.FSR.ActiveVersion`, `.ActiveBackend`, `.CapabilityStatus`, `.SupportsFSR412`, and `.SupportsFSR31` report capabilities and the verified provider. This plugin includes upscaling only.
+
+On Linux, run `ldd Binaries/ThirdParty/Linux/libffx_vk_linux.so` to check the bridge against your distro's system libraries. Rebuild it on the target distro with `Native/prepare.sh` from the source repository if needed. See [third-party notices](THIRD-PARTY-NOTICES.md) for SDK binary provenance and licensing.

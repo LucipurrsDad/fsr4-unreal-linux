@@ -74,6 +74,7 @@ void AFsrVulkanTestMode::StartPlay()
 	}
 	FParse::Value(FCommandLine::Get(), TEXT("FsrCapture="), CapturePath);
 	bExercise = FParse::Param(FCommandLine::Get(), TEXT("FsrExercise"));
+	bProviderExercise = FParse::Param(FCommandLine::Get(), TEXT("FsrProviderExercise"));
 }
 
 void AFsrVulkanTestMode::Tick(float DeltaSeconds)
@@ -110,11 +111,42 @@ void AFsrVulkanTestMode::Tick(float DeltaSeconds)
 		default: break;
 		}
 	}
-	if (!CapturePath.IsEmpty() && Frame == 90)
+	if (bProviderExercise)
+	{
+		static constexpr int32 Modes[] = {0, 3, 4, 1, 0};
+		const int32 Step = (Frame - 1) / 24;
+		if (Step < UE_ARRAY_COUNT(Modes))
+		{
+			auto& Console = IConsoleManager::Get();
+			const int32 Mode = Modes[Step];
+			if (Frame % 24 == 1)
+			{
+				Console.FindConsoleVariable(TEXT("r.FidelityFX.FSR.RequestProvider"))->Set(Mode, ECVF_SetByConsole);
+			}
+			if (Frame % 24 == 0)
+			{
+				const int32 ML = Console.FindConsoleVariable(TEXT("r.FidelityFX.FSR.SupportsFSR412"))->GetInt();
+				const int32 Compute = Console.FindConsoleVariable(TEXT("r.FidelityFX.FSR.SupportsFSR31"))->GetInt();
+				const FString Active = Console.FindConsoleVariable(TEXT("r.FidelityFX.FSR.ActiveVersion"))->GetString();
+				const FString Backend = Console.FindConsoleVariable(TEXT("r.FidelityFX.FSR.ActiveBackend"))->GetString();
+				const bool bExpectML = (Mode == 0 || Mode == 4) && ML == 1;
+				const bool bExpectCompute = !bExpectML && (Mode == 0 || Mode == 3) && Compute == 1;
+				const bool bMatches = bExpectML ? Active == TEXT("4.1.2")
+					: bExpectCompute ? Active.StartsWith(TEXT("3.1.")) : Active == TEXT("None");
+				UE_LOG(LogTemp, Display, TEXT("FSR exercise: request=%d active=%s backend=%s ML=%d compute=%d matched=%d"),
+					Mode, *Active, *Backend, ML, Compute, bMatches);
+				if (ML < 0 || Compute < 0 || !bMatches)
+				{
+					FPlatformMisc::RequestExitWithStatus(false, 1);
+				}
+			}
+		}
+	}
+	if (!CapturePath.IsEmpty() && Frame == (bProviderExercise ? 115 : 90))
 	{
 		FScreenshotRequest::RequestScreenshot(CapturePath, false, false);
 	}
-	if (!CapturePath.IsEmpty() && Frame >= 120)
+	if ((!CapturePath.IsEmpty() || bProviderExercise) && Frame >= 120)
 	{
 		FPlatformMisc::RequestExit(false);
 	}

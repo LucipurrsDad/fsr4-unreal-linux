@@ -22,17 +22,24 @@ fsr4-unreal-linux/
 │   ├── package-plugin.sh             Builds, checks, and zips the Linux release asset
 │   └── run-with-fsr4.sh               Compatibility entry point for older launch commands
 ├── Plugins/FSR/
-│   ├── FSR.uplugin                    Linux temporal-only module manifest
+│   ├── FSR.uplugin                    Linux and Win64 temporal upscaling module manifest
 │   ├── README.md                      Install and launch the standalone plugin
 │   ├── LICENSE.txt                    AMD Unreal plugin MIT notice
 │   ├── THIRD-PARTY-NOTICES.md          Redistributed components and license exceptions
 │   ├── AMD-SDK-3RDPARTY.md             Unmodified upstream SDK third-party notice
 │   ├── SDK-SHA256SUMS                  Original signed loader and upscaler checksums
+│   ├── SDK-Win64-SHA256SUMS            Checksums for the four Win64 staged SDK DLLs
 │   ├── ffx-vk-linux.LICENSE           Upstream bridge MIT notice
 │   ├── Binaries/ThirdParty/Linux/
 │   │   ├── amd_fidelityfx_loader_vk.dll    Original signed SDK 2.4 Vulkan loader
 │   │   └── amd_fidelityfx_upscaler_vk.dll  Original signed SDK 2.4 Vulkan upscaler
-│   ├── Config/FilterPlugin.ini       Allowlisted runtime files, notices and launcher for packaged plugin
+│   ├── Binaries/ThirdParty/Win64/
+│   │   ├── amd_fidelityfx_loader_dx12.dll   Original signed SDK 2.4 DirectX 12 loader
+│   │   └── amd_fidelityfx_upscaler_dx12.dll Original signed SDK 2.4 DirectX 12 upscaler
+│   ├── Config/
+│   │   ├── FilterPlugin.ini           Shared notices and packaging rules
+│   │   ├── FilterPluginLinux.ini      Linux bridge, Vulkan DLLs and launcher allowlist
+│   │   └── FilterPluginWin64.ini      Win64 DirectX 12 and Vulkan SDK allowlist
 │   ├── Resources/Icon128.png          AMD plugin icon
 │   ├── Tools/run-with-fsr4.sh          Compatibility entry point for older launch commands
 │   ├── Shaders/Private/
@@ -41,10 +48,15 @@ fsr4-unreal-linux/
 │   │   ├── PostProcessFFX_FSRCreateReactiveMask.usf  AMD optional mask generation
 │   │   └── PostProcessFFX_FSRDeDither.usf            AMD scene-color preprocessing
 │   └── Source/
-│       ├── FFXShared/                  AMD shared API, engine compatibility headers and backend interface
+│       ├── FFXShared/                  Shared backend interface and SDK provider enumeration/verification
 │       ├── FFXFSRApi/                  AMD FSR SDK declaration wrapper
-│       ├── FFXFSRSettings/             AMD settings UI and console variables
+│       ├── FFXFSRSettings/             AMD settings UI, gameplay API and read-only runtime CVars
+│       │   ├── Public/FFXFSRRuntimeLibrary.h    Blueprint and C++ provider settings and status
+│       │   └── Private/FFXFSRRuntimeLibrary.cpp Runtime status publication and CVars
 │       ├── FFXFSRTemporalUpscaling/    AMD renderer integration, history and input passes
+│       ├── FFXD3D12Backend/
+│       │   ├── FFXD3D12Backend.Build.cs         Win64 D3D12RHI dependencies and SDK staging
+│       │   └── Private/FFXD3D12Backend.cpp       SDK device, resources, dispatch and teardown
 │       ├── FFXVulkanBackend/
 │       │   ├── FFXVulkanBackend.Build.cs          VulkanRHI dependencies and runtime staging
 │       │   └── Private/FFXVulkanBackend.cpp       Provider load/pin/check, native Vulkan dispatch, timing and teardown
@@ -56,5 +68,5 @@ fsr4-unreal-linux/
         ├── FsrVulkanTest.Build.cs      Test game dependencies
         ├── FsrVulkanTest.cpp           Game module registration
         ├── FsrVulkanTestMode.h         Test scene state and input declarations
-        └── FsrVulkanTestMode.cpp       Animated test scene, exercise sequence and screenshot capture
+        └── FsrVulkanTestMode.cpp       Animated scene, quality/provider exercises and capture
 ```

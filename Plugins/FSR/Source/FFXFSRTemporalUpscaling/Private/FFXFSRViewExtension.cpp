@@ -90,6 +90,9 @@ FFXFSRViewExtension::FFXFSRViewExtension(const FAutoRegister& AutoRegister) : FS
 	static IConsoleVariable* CVarSSRExperimentalDenoiser = IConsoleManager::Get().FindConsoleVariable(TEXT("r.SSR.ExperimentalDenoiser"));
 
 	bFSRSupported = GDynamicRHI && GDynamicRHI->GetInterfaceType() == ERHIInterfaceType::Vulkan;
+#if PLATFORM_WINDOWS
+	bFSRSupported |= GDynamicRHI && GDynamicRHI->GetInterfaceType() == ERHIInterfaceType::D3D12;
+#endif
 
 	VertexDeformationOutputsVelocity = CVarVertexDeformationOutputsVelocity ? CVarVertexDeformationOutputsVelocity->GetInt() : 0;
 	VelocityEnableLandscapeGrass = CVarVelocityEnableLandscapeGrass ? CVarVelocityEnableLandscapeGrass->GetInt() : 0;
@@ -120,15 +123,7 @@ void FFXFSRViewExtension::SetupViewFamily(FSceneViewFamily& InViewFamily)
 		IFFXFSRTemporalUpscalingModule& FSRModuleInterface = FModuleManager::GetModuleChecked<IFFXFSRTemporalUpscalingModule>(TEXT("FFXFSRTemporalUpscaling"));
 		FFXFSRTemporalUpscaler* Upscaler = FSRModuleInterface.GetFSRUpscaler();
 		check(Upscaler);
-		if (CVarEnableFSR.GetValueOnGameThread() && !Upscaler->IsApiSupported())
-		{
-			FString Error;
-			if (!Upscaler->Initialize(Error))
-			{
-				UE_LOG(LogFSR, Error, TEXT("FSR 4.1.2 enable rejected; r.FidelityFX.FSR.Enabled remains 0. %s"), *Error);
-				CVarEnableFSR->SetWithCurrentPriority(0);
-			}
-		}
+		Upscaler->UpdateProvider();
 
 		const bool EnableFSR = Upscaler->IsApiSupported() && CVarEnableFSR.GetValueOnGameThread() != 0;
 

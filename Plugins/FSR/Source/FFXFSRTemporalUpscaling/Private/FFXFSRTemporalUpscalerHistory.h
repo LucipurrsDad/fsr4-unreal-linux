@@ -103,7 +103,8 @@ struct FFXFSRState : public FRHIResource
 	uint64 HistoryGeneration = 0;
 	uint64 LastUsedFrame;
 	uint32 ViewID;
-	uint32 RequestedFSRProvider;
+	uint64 ProviderId = 0;
+	uint64 ReportedSelection = 0; // RHI thread
 
 private:
 	TQueue<FGPUFenceRHIRef, EQueueMode::Spsc> ActiveFences;
