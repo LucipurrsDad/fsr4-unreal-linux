@@ -1,0 +1,35 @@
+diff --git a/Engine/Source/Runtime/VulkanRHI/Private/VulkanContext.cpp b/Engine/Source/Runtime/VulkanRHI/Private/VulkanContext.cpp
+--- a/Engine/Source/Runtime/VulkanRHI/Private/VulkanContext.cpp
++++ b/Engine/Source/Runtime/VulkanRHI/Private/VulkanContext.cpp
+@@ -305,6 +305,16 @@ void FVulkanCommandListContext::RHIEndParallelRenderPass()
+ 		if (CommandBufferHandles.Num())
+ 		{
+ 			VulkanRHI::vkCmdExecuteCommands(ParentCommandBuffer.GetHandle(), CommandBufferHandles.Num(), CommandBufferHandles.GetData());
++
++			// Executing secondary command buffers leaves the primary's recorded
++			// graphics state undefined. Keep the logical RHI state, but force it
++			// to be recorded again in the primary before the next draw.
++			ParentCommandBuffer.bHasPipeline = false;
++			ParentCommandBuffer.bHasViewport = false;
++			ParentCommandBuffer.bHasScissor = false;
++			ParentCommandBuffer.bHasStencilRef = false;
++			ParentCommandBuffer.bNeedsDynamicStateSet = true;
++			GetPendingGfxState()->InvalidateVertexStreams();
+ 		}
+ 	}
+ 
+diff --git a/Engine/Source/Runtime/VulkanRHI/Private/VulkanPendingState.h b/Engine/Source/Runtime/VulkanRHI/Private/VulkanPendingState.h
+--- a/Engine/Source/Runtime/VulkanRHI/Private/VulkanPendingState.h
++++ b/Engine/Source/Runtime/VulkanRHI/Private/VulkanPendingState.h
+@@ -307,6 +307,11 @@ class FVulkanPendingGfxState
+ 	{
+ 	}
+ 
++	void InvalidateVertexStreams()
++	{
++		bDirtyVertexStreams = true;
++	}
++
+ protected:
+ 	TArray<VkViewport, TInlineAllocator<2>> Viewports;
+ 	TArray<VkRect2D, TInlineAllocator<2>> Scissors;

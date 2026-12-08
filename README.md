@@ -2,6 +2,10 @@
 
 An unofficial community extension of AMD's Unreal plugin with one temporal upscaler for **FSR 4.1.2 ML** and **FSR 3.1 compute**. The Linux Vulkan backend uses [ffx-vk-linux](https://github.com/DuIslingr/ffx-vk-linux) to load AMD's original signed Vulkan DLLs in-process; Unreal and Vulkan run natively. Win64 uses AMD's native SDK binaries.
 
+## Optional Vulkan RHI repair (UE 5.6.1)
+
+Stock UE 5.6.1 on Linux Vulkan can draw with viewport, scissor and pipeline state left undefined after parallel raster passes execute secondary command buffers (Khronos `VUID-…-07831/07832`). In City Sample scenes this showed up as wrong-view or camera-angle-dependent black rendering. [`EnginePatches/UE-5.6.1-Vulkan-secondary-state`](EnginePatches/UE-5.6.1-Vulkan-secondary-state/README.md) is a small, hash-pinned engine source patch with apply/check/reverse tooling and installation steps for both source-built and Epic's installed Linux engine. It is independent of this plugin, validated with FSR disabled and stock TSR, and keeps parallel rendering and async compute enabled. The plugin works without it; apply it if your project shows these symptoms or validation messages. See [`EnginePatches/`](EnginePatches/README.md) and the [regression report](VULKAN_RENDERING.md).
+
 ## Platforms and hardware
 
 | Platform / backend | Providers | Validation |
