@@ -1,3 +1,246 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4274690..02437c5 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -26,9 +26,9 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/vk_thunks.inc
+ 
+ add_library(ffx_vk_linux SHARED
+     src/pe.cpp src/teb.cpp src/win32.cpp src/win32_runtime.cpp src/win32_security.cpp
+-    src/adapter.cpp src/spirv_images.cpp src/vk_thunks.cpp src/ffxvk.cpp
++    src/adapter.cpp src/spirv_images.cpp src/vk_thunks.cpp src/ffxvk.cpp src/trace.cpp
+     ${CMAKE_CURRENT_BINARY_DIR}/vk_thunks.inc)
+-target_include_directories(ffx_vk_linux PUBLIC include third_party/ffx/api/include third_party/ffx/upscalers/include PRIVATE src ${CMAKE_CURRENT_BINARY_DIR})
++target_include_directories(ffx_vk_linux PUBLIC include third_party/ffx/api/include third_party/ffx/upscalers/include third_party/ffx/framegeneration/include PRIVATE src ${CMAKE_CURRENT_BINARY_DIR})
+ target_link_libraries(ffx_vk_linux PUBLIC Vulkan::Headers PRIVATE ${CMAKE_DL_LIBS} pthread OpenSSL::Crypto ${SPIRV_TOOLS_LIBRARY} PkgConfig::DRM)
+ set_target_properties(ffx_vk_linux PROPERTIES CXX_VISIBILITY_PRESET hidden)
+ target_compile_options(ffx_vk_linux PRIVATE -Wall -Wno-attributes -Wno-deprecated-declarations)
+@@ -36,6 +36,9 @@ target_compile_options(ffx_vk_linux PRIVATE -Wall -Wno-attributes -Wno-deprecate
+ add_executable(peinfo tools/peinfo.cpp)
+ add_executable(ffxquery tools/ffxquery.cpp tools/upscale_smoke.cpp)
+ target_link_libraries(ffxquery PRIVATE ffx_vk_linux Vulkan::Vulkan)
++# fgsmoke: frame generation (swapchain + context) on a headless surface
++add_executable(fgsmoke tools/fgsmoke.cpp)
++target_link_libraries(fgsmoke PRIVATE ffx_vk_linux Vulkan::Vulkan)
+ 
+ # ffxasync: FSR on a compute-only queue against the graphics queue (needs glslc for its load shader)
+ find_program(GLSLC glslc)
+@@ -55,8 +58,8 @@ endif()
+ 
+ include(CTest)
+ if(BUILD_TESTING)
+-    add_executable(runtime_checks tests/win32_runtime.cpp src/win32_runtime.cpp src/teb.cpp)
+-    target_include_directories(runtime_checks PRIVATE src)
++    add_executable(runtime_checks tests/win32_runtime.cpp src/win32_runtime.cpp src/teb.cpp src/trace.cpp)
++    target_include_directories(runtime_checks PRIVATE src include)
+     target_link_libraries(runtime_checks PRIVATE pthread)
+     target_compile_options(runtime_checks PRIVATE -UNDEBUG)
+     add_test(NAME windows_runtime COMMAND runtime_checks)
+diff --git a/include/ffx_vk_linux.h b/include/ffx_vk_linux.h
+index 84948a6..0d8cfbe 100644
+--- a/include/ffx_vk_linux.h
++++ b/include/ffx_vk_linux.h
+@@ -35,6 +35,14 @@ __attribute__((visibility("default"))) const char* ffxvkError(void);
+ // amd_fidelityfx_upscaler_vk.dll holds both models and this cannot fail)
+ __attribute__((visibility("default"))) int ffxvkFsr4Model(const char* model);
+ 
++// FFXVK_TRACE_RING=1: an in-memory trace of the DLL's synchronisation (diagnostics; off by default). The program may add
++// its own notes and submissions, and dump the trace (with the current values of the timeline semaphores seen) to stderr.
++#include "ffx_vk_linux_stats.h"
++__attribute__((visibility("default"))) int ffxvkTraceEnabled(void);
++__attribute__((visibility("default"))) void ffxvkTraceNote(const char* text);
++__attribute__((visibility("default"))) void ffxvkTraceSubmit(const char* who, VkQueue queue, uint32_t count, const VkSubmitInfo* submits);
++__attribute__((visibility("default"))) void ffxvkTraceDump(VkDevice device, PFN_vkGetSemaphoreCounterValue counterValue, unsigned last);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/include/ffx_vk_linux_stats.h b/include/ffx_vk_linux_stats.h
+new file mode 100644
+index 0000000..f280094
+--- /dev/null
++++ b/include/ffx_vk_linux_stats.h
+@@ -0,0 +1,20 @@
++// Always-on bridge health counters (no tracing needed). A healthy frame-generation run presents ~2 real images per
++// game frame, has no present errors and no refusals; cpuWaitMaxNs is the longest CPU semaphore wait in AMD's threads
++// since the last ffxvkResetWaitMax(). Standalone so it can be included without the FidelityFX API headers.
++#pragma once
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct FfxvkStats {
++    uint64_t realPresents, realPresentErrors, cpuWaits, cpuWaitTimeouts, cpuWaitMaxNs, refusals;
++} FfxvkStats;
++__attribute__((visibility("default"))) void ffxvkGetStats(FfxvkStats* out);
++__attribute__((visibility("default"))) void ffxvkResetWaitMax(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/ffxvk.cpp b/src/ffxvk.cpp
+index 9b1ed20..f185800 100644
+--- a/src/ffxvk.cpp
++++ b/src/ffxvk.cpp
+@@ -8,6 +8,9 @@
+ #include "vk_thunks.h"
+ #include "win32.h"
+ 
++#include "ffx_framegeneration.h"
++#include "vk/ffx_api_framegeneration_vk.h"
++
+ #include <algorithm>
+ #include <atomic>
+ #include <cstdio>
+@@ -15,6 +18,8 @@
+ #include <cstring>
+ #include <cwchar>
+ #include <filesystem>
++#include <map>
++#include <memory>
+ #include <mutex>
+ #include <string>
+ #include <vector>
+@@ -98,6 +103,97 @@ const ffxAllocationCallbacks* bridgeAlloc(const ffxAllocationCallbacks* cb) {
+     return &ms;
+ }
+ 
++// ---- frame generation: callbacks the DLL keeps and calls later (from its own threads), and the swapchain functions it
++// hands back. Unlike the per-call swaps below these must outlive the call.
++//
++// A callback with a user context: the context replaced by a record holding the Linux callback and the program's own
++// context, one per (callback, context) pair - configure is called every frame, so records are reused, never freed.
++struct CallbackRecord { void* native; void* context; };
++std::mutex callbackMutex;
++std::map<std::pair<void*, void*>, std::unique_ptr<CallbackRecord>> callbackRecords;
++CallbackRecord* callbackRecord(void* native, void* context) {
++    std::lock_guard<std::mutex> lock(callbackMutex);
++    auto& r = callbackRecords[{native, context}];
++    if (!r) r.reset(new CallbackRecord{native, context});
++    return r.get();
++}
++__attribute__((ms_abi)) ffxReturnCode_t msPresentCallback(ffxCallbackDescFrameGenerationPresent* params, void* record) {
++    auto* r = static_cast<CallbackRecord*>(record);
++    return reinterpret_cast<FfxApiPresentCallbackFunc>(r->native)(params, r->context);
++}
++__attribute__((ms_abi)) ffxReturnCode_t msFrameGenerationCallback(ffxDispatchDescFrameGeneration* params, void* record) {
++    auto* r = static_cast<CallbackRecord*>(record);
++    return reinterpret_cast<FfxApiFrameGenerationDispatchFunc>(r->native)(params, r->context);
++}
++// VkQueueInfoFFXAPI::submitFunc has no context: one slot per queue of the swapchain description (the latest swapchain's)
++std::atomic<PFN_vkQueueSubmitFFXAPI> nativeSubmit[4];
++template <int Slot>
++__attribute__((ms_abi)) VkResult msSubmit(uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
++    return nativeSubmit[Slot].load()(count, submits, fence);
++}
++using MsSubmit = VkResult __attribute__((ms_abi)) (*)(uint32_t, const VkSubmitInfo*, VkFence);
++constexpr MsSubmit msSubmits[4] = {&msSubmit<0>, &msSubmit<1>, &msSubmit<2>, &msSubmit<3>};
++
++// The swapchain functions the DLL returns (FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK), Microsoft x64, wrapped for
++// Linux callers (one frame generation swapchain at a time). Allocation callbacks are not passed on: theirs would be
++// Linux functions called with the DLL's convention (Unreal passes none).
++struct MsSwapchainFunctions {
++    VkResult __attribute__((ms_abi)) (*create)(VkDevice, const VkSwapchainCreateInfoKHR*, const VkAllocationCallbacks*, VkSwapchainKHR*, void*);
++    void __attribute__((ms_abi)) (*destroy)(VkDevice, VkSwapchainKHR, const VkAllocationCallbacks*, void*);
++    VkResult __attribute__((ms_abi)) (*getImages)(VkDevice, VkSwapchainKHR, uint32_t*, VkImage*);
++    VkResult __attribute__((ms_abi)) (*acquire)(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*);
++    VkResult __attribute__((ms_abi)) (*present)(VkQueue, const VkPresentInfoKHR*);
++    void __attribute__((ms_abi)) (*setHdrMetadata)(VkDevice, uint32_t, const VkSwapchainKHR*, const VkHdrMetadataEXT*);
++    uint64_t __attribute__((ms_abi)) (*lastPresentCount)(VkSwapchainKHR);
++};
++MsSwapchainFunctions msSwapchain{};
++VkResult fgCreateSwapchain(VkDevice d, const VkSwapchainCreateInfoKHR* info, const VkAllocationCallbacks*, VkSwapchainKHR* out, void* context) {
++    ffxvk::ensureThread();
++    return msSwapchain.create(d, info, nullptr, out, context);
++}
++void fgDestroySwapchain(VkDevice d, VkSwapchainKHR swapchain, const VkAllocationCallbacks*, void* context) {
++    ffxvk::ensureThread();
++    msSwapchain.destroy(d, swapchain, nullptr, context);
++}
++VkResult fgGetSwapchainImages(VkDevice d, VkSwapchainKHR swapchain, uint32_t* count, VkImage* images) {
++    ffxvk::ensureThread();
++    return msSwapchain.getImages(d, swapchain, count, images);
++}
++VkResult fgAcquireNextImage(VkDevice d, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* index) {
++    ffxvk::ensureThread();
++    return msSwapchain.acquire(d, swapchain, timeout, semaphore, fence, index);
++}
++VkResult fgQueuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
++    ffxvk::ensureThread();
++    return msSwapchain.present(queue, info);
++}
++void fgSetHdrMetadata(VkDevice d, uint32_t count, const VkSwapchainKHR* swapchains, const VkHdrMetadataEXT* metadata) {
++    ffxvk::ensureThread();
++    msSwapchain.setHdrMetadata(d, count, swapchains, metadata);
++}
++uint64_t fgLastPresentCount(VkSwapchainKHR swapchain) {
++    ffxvk::ensureThread();
++    return msSwapchain.lastPresentCount(swapchain);
++}
++// the query's outputs, as the DLL filled them, replaced by the Linux wrappers above
++void wrapSwapchainFunctions(ffxQueryDescSwapchainReplacementFunctionsVK* q) {
++    auto take = [](auto& slot, auto* from) { slot = reinterpret_cast<std::remove_reference_t<decltype(slot)>>(from); };
++    take(msSwapchain.create, q->pOutCreateSwapchainFFXAPI);
++    take(msSwapchain.destroy, q->pOutDestroySwapchainFFXAPI);
++    take(msSwapchain.getImages, q->pOutGetSwapchainImagesKHR);
++    take(msSwapchain.acquire, q->pOutAcquireNextImageKHR);
++    take(msSwapchain.present, q->pOutQueuePresentKHR);
++    take(msSwapchain.setHdrMetadata, q->pOutSetHdrMetadataEXT);
++    take(msSwapchain.lastPresentCount, q->pOutGetLastPresentCountFFXAPI);
++    q->pOutCreateSwapchainFFXAPI = msSwapchain.create ? &fgCreateSwapchain : nullptr;
++    q->pOutDestroySwapchainFFXAPI = msSwapchain.destroy ? &fgDestroySwapchain : nullptr;
++    q->pOutGetSwapchainImagesKHR = msSwapchain.getImages ? &fgGetSwapchainImages : nullptr;
++    q->pOutAcquireNextImageKHR = msSwapchain.acquire ? &fgAcquireNextImage : nullptr;
++    q->pOutQueuePresentKHR = msSwapchain.present ? &fgQueuePresent : nullptr;
++    q->pOutSetHdrMetadataEXT = msSwapchain.setHdrMetadata ? &fgSetHdrMetadata : nullptr;
++    q->pOutGetLastPresentCountFFXAPI = msSwapchain.lastPresentCount ? &fgLastPresentCount : nullptr;
++}
++
+ // each Linux function pointer in a description chain swapped for its bridge, put back after
+ struct Swaps {
+     std::vector<std::pair<void**, void*>> undo;
+@@ -129,6 +225,30 @@ struct Swaps {
+                 if (d->fpMessage) appMessage = d->fpMessage, swap(reinterpret_cast<void**>(&d->fpMessage), reinterpret_cast<void*>(&msMessage));
+                 break;
+             }
++            case FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION: {
++                auto* d = reinterpret_cast<ffxConfigureDescFrameGeneration*>(h);
++                if (d->presentCallback) {
++                    CallbackRecord* r = callbackRecord(reinterpret_cast<void*>(d->presentCallback), d->presentCallbackUserContext);
++                    swap(reinterpret_cast<void**>(&d->presentCallback), reinterpret_cast<void*>(&msPresentCallback));
++                    swap(&d->presentCallbackUserContext, r);
++                }
++                if (d->frameGenerationCallback) {
++                    CallbackRecord* r = callbackRecord(reinterpret_cast<void*>(d->frameGenerationCallback), d->frameGenerationCallbackUserContext);
++                    swap(reinterpret_cast<void**>(&d->frameGenerationCallback), reinterpret_cast<void*>(&msFrameGenerationCallback));
++                    swap(&d->frameGenerationCallbackUserContext, r);
++                }
++                break;
++            }
++            case FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK: {
++                auto* d = reinterpret_cast<ffxCreateContextDescFrameGenerationSwapChainVK*>(h);
++                VkQueueInfoFFXAPI* queues[4] = {&d->gameQueue, &d->asyncComputeQueue, &d->presentQueue, &d->imageAcquireQueue};
++                for (int i = 0; i < 4; ++i)
++                    if (queues[i]->submitFunc) {
++                        nativeSubmit[i] = queues[i]->submitFunc;
++                        swap(reinterpret_cast<void**>(&queues[i]->submitFunc), reinterpret_cast<void*>(msSubmits[i]));
++                    }
++                break;
++            }
+             case FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG: {
+                 auto* d = reinterpret_cast<ffxConfigureDescGlobalDebug*>(h);
+                 if (d->fpMessage) appMessage = d->fpMessage, swap(reinterpret_cast<void**>(&d->fpMessage), reinterpret_cast<void*>(&msMessage));
+@@ -387,6 +507,8 @@ ffxReturnCode_t ffxQuery(ffxContext* context, ffxQueryDescHeader* desc) {
+         s.chain(desc);
+         result = entries.query(context, desc);
+     }
++    if (result == FFX_API_RETURN_OK && desc && desc->type == FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK)
++        wrapSwapchainFunctions(reinterpret_cast<ffxQueryDescSwapchainReplacementFunctionsVK*>(desc));
+     // a context of the second instance: the version the program knows it by
+     if (result == FFX_API_RETURN_OK && desc && desc->type == FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION) {
+         auto* q = reinterpret_cast<ffxQueryGetProviderVersion*>(desc);
 diff --git a/src/spirv_images.cpp b/src/spirv_images.cpp
 index 4430045..63d3be4 100644
 --- a/src/spirv_images.cpp
@@ -70,6 +313,1574 @@ index 4430045..63d3be4 100644
          if (i.op() == Op::OpTypeImage && !floatAdded) {
              emit(output.words, Op::OpTypeFloat, {full, 32});
              floatAdded = true;
+diff --git a/src/trace.cpp b/src/trace.cpp
+new file mode 100644
+index 0000000..fb9183f
+--- /dev/null
++++ b/src/trace.cpp
+@@ -0,0 +1,168 @@
++#include "trace.h"
++
++#include "ffx_vk_linux_stats.h"
++
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <ctime>
++#include <mutex>
++#include <set>
++#include <string>
++#include <utility>
++
++namespace ffxvk::trace {
++namespace {
++constexpr size_t kEntries = 1u << 15;
++struct Entry {
++    std::atomic<uint64_t> sequence{0};   // 0: never written
++    uint64_t ns = 0;
++    uint32_t tid = 0;
++    char text[200] = {};
++};
++std::array<Entry, kEntries> ring;
++std::atomic<uint64_t> head{0};
++std::mutex semaphoresMutex;
++std::set<uint64_t> semaphores;
++
++uint64_t now() {
++    timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
++}
++struct Counters {
++    std::atomic<uint64_t> presents{0}, presentErrors{0}, cpuWaits{0}, cpuWaitTimeouts{0}, cpuWaitMaxNs{0}, refusals{0};
++} counters;
++std::mutex refusedMutex;
++std::set<std::pair<std::string, int>> refusedSites;
++} // namespace
++
++uint32_t refused(const char* function, int line, uint32_t code) {
++    counters.refusals.fetch_add(1, std::memory_order_relaxed);
++    bool first;
++    {
++        std::lock_guard<std::mutex> lock(refusedMutex);
++        first = refusedSites.emplace(function ? function : "?", line).second;
++    }
++    if (first)
++        std::fprintf(stderr, "ffxvk: refused %s (win32 stand-in, line %d): error %u. Further refusals here are counted, not printed\n",
++                     function ? function : "?", line, code);
++    record("refused %s line %d error %u", function ? function : "?", line, code);
++    return code;
++}
++
++void countPresent(int result) {
++    counters.presents.fetch_add(1, std::memory_order_relaxed);
++    if (result < 0) counters.presentErrors.fetch_add(1, std::memory_order_relaxed);
++}
++
++void countCpuWait(uint64_t nanoseconds, int result) {
++    counters.cpuWaits.fetch_add(1, std::memory_order_relaxed);
++    if (result == VK_TIMEOUT) counters.cpuWaitTimeouts.fetch_add(1, std::memory_order_relaxed);
++    uint64_t seen = counters.cpuWaitMaxNs.load(std::memory_order_relaxed);
++    while (nanoseconds > seen && !counters.cpuWaitMaxNs.compare_exchange_weak(seen, nanoseconds, std::memory_order_relaxed)) {}
++}
++
++bool enabled() {
++    static const bool on = std::getenv("FFXVK_TRACE_RING") != nullptr;
++    return on;
++}
++
++void record(const char* format, ...) {
++    if (!enabled()) return;
++    const uint64_t sequence = head.fetch_add(1, std::memory_order_relaxed) + 1;
++    Entry& e = ring[sequence % kEntries];
++    e.ns = now();
++    e.tid = uint32_t(syscall(SYS_gettid));
++    va_list args;
++    va_start(args, format);
++    std::vsnprintf(e.text, sizeof e.text, format, args);
++    va_end(args);
++    e.sequence.store(sequence, std::memory_order_release);
++}
++
++void noteSemaphore(VkSemaphore semaphore) {
++    if (!enabled() || !semaphore) return;
++    std::lock_guard<std::mutex> lock(semaphoresMutex);
++    semaphores.insert(uint64_t(semaphore));
++}
++
++void submit(const char* who, VkQueue queue, uint32_t count, const VkSubmitInfo* submits) {
++    if (!enabled()) return;
++    for (uint32_t i = 0; i < count; ++i) {
++        const VkTimelineSemaphoreSubmitInfo* tl = nullptr;
++        for (auto* h = static_cast<const VkBaseInStructure*>(submits[i].pNext); h; h = h->pNext)
++            if (h->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) tl = reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(h);
++        std::string line;
++        for (uint32_t w = 0; w < submits[i].waitSemaphoreCount; ++w) {
++            noteSemaphore(submits[i].pWaitSemaphores[w]);
++            char item[64];
++            const bool timeline = tl && w < tl->waitSemaphoreValueCount && tl->pWaitSemaphoreValues;
++            std::snprintf(item, sizeof item, " W%llx%s%llu", (unsigned long long)uint64_t(submits[i].pWaitSemaphores[w]),
++                          timeline ? ">=" : ":bin", timeline ? (unsigned long long)tl->pWaitSemaphoreValues[w] : 0ull);
++            line += item;
++        }
++        for (uint32_t g = 0; g < submits[i].signalSemaphoreCount; ++g) {
++            noteSemaphore(submits[i].pSignalSemaphores[g]);
++            char item[64];
++            const bool timeline = tl && g < tl->signalSemaphoreValueCount && tl->pSignalSemaphoreValues;
++            std::snprintf(item, sizeof item, " S%llx%s%llu", (unsigned long long)uint64_t(submits[i].pSignalSemaphores[g]),
++                          timeline ? "=" : ":bin", timeline ? (unsigned long long)tl->pSignalSemaphoreValues[g] : 0ull);
++            line += item;
++        }
++        record("submit[%s] q%llx cb%u%s", who, (unsigned long long)uintptr_t(queue), submits[i].commandBufferCount, line.c_str());
++    }
++}
++
++} // namespace ffxvk::trace
++
++extern "C" {
++
++__attribute__((visibility("default"))) int ffxvkTraceEnabled(void) { return ffxvk::trace::enabled() ? 1 : 0; }
++
++__attribute__((visibility("default"))) void ffxvkGetStats(FfxvkStats* out) {
++    if (!out) return;
++    out->realPresents = ffxvk::trace::counters.presents.load(std::memory_order_relaxed);
++    out->realPresentErrors = ffxvk::trace::counters.presentErrors.load(std::memory_order_relaxed);
++    out->cpuWaits = ffxvk::trace::counters.cpuWaits.load(std::memory_order_relaxed);
++    out->cpuWaitTimeouts = ffxvk::trace::counters.cpuWaitTimeouts.load(std::memory_order_relaxed);
++    out->cpuWaitMaxNs = ffxvk::trace::counters.cpuWaitMaxNs.load(std::memory_order_relaxed);
++    out->refusals = ffxvk::trace::counters.refusals.load(std::memory_order_relaxed);
++}
++__attribute__((visibility("default"))) void ffxvkResetWaitMax(void) { ffxvk::trace::counters.cpuWaitMaxNs.store(0, std::memory_order_relaxed); }
++__attribute__((visibility("default"))) void ffxvkTraceNote(const char* text) { ffxvk::trace::record("note %s", text ? text : ""); }
++
++__attribute__((visibility("default"))) void ffxvkTraceSubmit(const char* who, VkQueue queue, uint32_t count, const VkSubmitInfo* submits) {
++    ffxvk::trace::submit(who, queue, count, submits);
++}
++
++__attribute__((visibility("default"))) void ffxvkTraceDump(VkDevice device, PFN_vkGetSemaphoreCounterValue counterValue, unsigned last) {
++    using namespace ffxvk::trace;
++    if (!enabled()) return;
++    const uint64_t end = head.load();
++    const uint64_t count = std::min<uint64_t>({end, last ? last : kEntries, kEntries});
++    std::fprintf(stderr, "==== ffx-vk-linux trace: last %llu of %llu events\n", (unsigned long long)count, (unsigned long long)end);
++    const uint64_t t0 = count ? ring[(end - count + 1) % kEntries].ns : 0;
++    for (uint64_t s = end - count + 1; s <= end; ++s) {
++        const Entry& e = ring[s % kEntries];
++        if (e.sequence.load(std::memory_order_acquire) != s) continue;
++        std::fprintf(stderr, "%9.3f ms t%u %s\n", double(e.ns - t0) / 1e6, e.tid, e.text);
++    }
++    if (device && counterValue) {
++        std::lock_guard<std::mutex> lock(semaphoresMutex);
++        std::fprintf(stderr, "==== timeline semaphore values now\n");
++        for (uint64_t h : semaphores) {
++            uint64_t value = 0;
++            if (counterValue(device, VkSemaphore(h), &value) == VK_SUCCESS)
++                std::fprintf(stderr, "  %llx = %llu\n", (unsigned long long)h, (unsigned long long)value);
++        }
++    }
++}
++
++} // extern "C"
+diff --git a/src/trace.h b/src/trace.h
+new file mode 100644
+index 0000000..c57682d
+--- /dev/null
++++ b/src/trace.h
+@@ -0,0 +1,25 @@
++// FFXVK_TRACE_RING: a low-overhead in-memory trace of the DLL's synchronisation (critical sections, events, CPU
++// semaphore waits/signals, queue submissions with timeline values), dumped on demand (ffxvkTraceDump). Off by default.
++#pragma once
++
++#include <cstdint>
++#include <vulkan/vulkan.h>
++
++namespace ffxvk::trace {
++
++bool enabled();
++void record(const char* format, ...) __attribute__((format(printf, 1, 2)));
++// timeline semaphores worth reporting in a dump (those waited on or signalled)
++void noteSemaphore(VkSemaphore semaphore);
++void submit(const char* who, VkQueue queue, uint32_t count, const VkSubmitInfo* submits);
++
++// Always on (no FFXVK_TRACE_RING needed): a Windows stand-in refusing a call. Prints
++// "ffxvk: refused <function> (line N): error E" to stderr once per call site and records it in the ring.
++// Returns `code` so it slots into `return lastError() = refused(__func__, __LINE__, code), value;`.
++uint32_t refused(const char* function, int line, uint32_t code);
++
++// Always-on health counters (relaxed atomics; cheap). Exported through ffxvkGetStats.
++void countPresent(int result);
++void countCpuWait(uint64_t nanoseconds, int result);
++
++} // namespace ffxvk::trace
+diff --git a/src/vk_thunks.cpp b/src/vk_thunks.cpp
+index 3bdd034..81aa87b 100644
+--- a/src/vk_thunks.cpp
++++ b/src/vk_thunks.cpp
+@@ -1,4 +1,9 @@
++#include <chrono>
+ #include "vk_thunks.h"
++#include "trace.h"
++#include <unistd.h>
++#include <sys/syscall.h>
++#include <string>
+ #include "spirv_images.h"
+ #include "adapter.h"
+ 
+@@ -326,6 +331,83 @@ __attribute__((ms_abi)) int32_t msUpdateProvider(VkDevice, void* data, uint32_t
+     return result;
+ }
+ 
++// ---- FFXVK_TRACE_RING (trace.h): the DLL's queue submissions and CPU semaphore waits/signals, with timeline values
++__attribute__((ms_abi)) VkResult msQueueSubmit(VkQueue queue, uint32_t n, const VkSubmitInfo* submits, VkFence fence) {
++    trace::submit("dll", queue, n, submits);
++    return r_vkQueueSubmit(queue, n, submits, fence);
++}
++__attribute__((ms_abi)) VkResult msQueueSubmit2(VkQueue queue, uint32_t n, const VkSubmitInfo2* submits, VkFence fence) {
++    if (trace::enabled())
++        for (uint32_t i = 0; i < n; ++i) {
++            std::string line;
++            for (uint32_t w = 0; w < submits[i].waitSemaphoreInfoCount; ++w) {
++                trace::noteSemaphore(submits[i].pWaitSemaphoreInfos[w].semaphore);
++                line += " W" + std::to_string(uint64_t(submits[i].pWaitSemaphoreInfos[w].semaphore)) + ">=" + std::to_string(submits[i].pWaitSemaphoreInfos[w].value);
++            }
++            for (uint32_t g = 0; g < submits[i].signalSemaphoreInfoCount; ++g) {
++                trace::noteSemaphore(submits[i].pSignalSemaphoreInfos[g].semaphore);
++                line += " S" + std::to_string(uint64_t(submits[i].pSignalSemaphoreInfos[g].semaphore)) + "=" + std::to_string(submits[i].pSignalSemaphoreInfos[g].value);
++            }
++            trace::record("submit2[dll] q%llx%s", (unsigned long long)uintptr_t(queue), line.c_str());
++        }
++    return r_vkQueueSubmit2(queue, n, submits, fence);
++}
++__attribute__((ms_abi)) VkResult msWaitSemaphores(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t timeout) {
++    const auto waitStart = std::chrono::steady_clock::now();
++    auto elapsed = [&] { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()); };
++    if (!trace::enabled()) {
++        const VkResult r = r_vkWaitSemaphores(device, info, timeout);
++        trace::countCpuWait(elapsed(), r);
++        return r;
++    }
++    std::string line;
++    for (uint32_t i = 0; i < info->semaphoreCount; ++i) {
++        trace::noteSemaphore(info->pSemaphores[i]);
++        char item[64];
++        std::snprintf(item, sizeof item, " %llx>=%llu", (unsigned long long)uint64_t(info->pSemaphores[i]), (unsigned long long)info->pValues[i]);
++        line += item;
++    }
++    trace::record("cpu-wait%s timeout %llu flags %u", line.c_str(), (unsigned long long)timeout, info->flags);
++    const VkResult r = r_vkWaitSemaphores(device, info, timeout);
++    trace::countCpuWait(elapsed(), r);
++    trace::record("cpu-wait done -> %d", r);
++    return r;
++}
++__attribute__((ms_abi)) VkResult msSignalSemaphore(VkDevice device, const VkSemaphoreSignalInfo* info) {
++    trace::noteSemaphore(info->semaphore);
++    trace::record("cpu-signal %llx=%llu", (unsigned long long)uint64_t(info->semaphore), (unsigned long long)info->value);
++    return r_vkSignalSemaphore(device, info);
++}
++
++__attribute__((ms_abi)) VkResult msAcquireNextImage(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore,
++                                                     VkFence fence, uint32_t* index) {
++    const VkResult r = r_vkAcquireNextImageKHR(device, swapchain, timeout, semaphore, fence, index);
++    trace::record("real-acquire sc%llx timeout %llu sem %llx -> %d index %u", (unsigned long long)uint64_t(swapchain),
++                  (unsigned long long)timeout, (unsigned long long)uint64_t(semaphore), r, index ? *index : ~0u);
++    return r;
++}
++__attribute__((ms_abi)) VkResult msQueuePresent(VkQueue queue, const VkPresentInfoKHR* info) {
++    trace::record("real-present q%llx index %u waits %u", (unsigned long long)uintptr_t(queue),
++                  info->swapchainCount ? info->pImageIndices[0] : ~0u, info->waitSemaphoreCount);
++    const VkResult r = r_vkQueuePresentKHR(queue, info);
++    trace::countPresent(r);
++    trace::record("real-present done -> %d", r);
++    return r;
++}
++__attribute__((ms_abi)) VkResult msGetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore, uint64_t* value) {
++    const VkResult r = r_vkGetSemaphoreCounterValue(device, semaphore, value);
++    // (polled constantly: recorded only when the value changed for that semaphore since the last poll on this thread)
++    if (trace::enabled()) {
++        thread_local VkSemaphore lastSemaphore = VK_NULL_HANDLE;
++        thread_local uint64_t lastValue = ~0ull;
++        if (semaphore != lastSemaphore || *value != lastValue) {
++            trace::record("counter %llx = %llu", (unsigned long long)uint64_t(semaphore), (unsigned long long)*value);
++            lastSemaphore = semaphore, lastValue = *value;
++        }
++    }
++    return r;
++}
++
+ // the hand-written wrappers in place of the generated ones (null: the generated one)
+ PFN_vkVoidFunction special(const char* name) {
+     if (std::strcmp(name, "vkGetPhysicalDeviceProperties2") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msProperties2);
+@@ -337,6 +419,13 @@ PFN_vkVoidFunction special(const char* name) {
+     if (std::strcmp(name, "vkCreateComputePipelines") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msCreateComputePipelines);
+     if (std::strcmp(name, "vkCmdPipelineBarrier") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msCmdPipelineBarrier);
+     if (std::strcmp(name, "vkCreateImage") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msCreateImage);
++    if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msQueueSubmit);
++    if (std::strcmp(name, "vkQueueSubmit2") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msQueueSubmit2);
++    if (std::strcmp(name, "vkWaitSemaphores") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msWaitSemaphores);
++    if (std::strcmp(name, "vkSignalSemaphore") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msSignalSemaphore);
++    if (std::strcmp(name, "vkAcquireNextImageKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msAcquireNextImage);
++    if (std::strcmp(name, "vkQueuePresentKHR") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msQueuePresent);
++    if (std::strcmp(name, "vkGetSemaphoreCounterValue") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&msGetSemaphoreCounterValue);
+     return nullptr;
+ }
+ 
+diff --git a/src/win32.cpp b/src/win32.cpp
+index 249df13..9aeae5f 100644
+--- a/src/win32.cpp
++++ b/src/win32.cpp
+@@ -33,6 +33,8 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "trace.h"
++
+ #define WINAPI __attribute__((ms_abi))
+ 
+ namespace ffxvk {
+@@ -226,13 +228,16 @@ WINAPI uint64_t k_GetTickCount64() {
+     clock_gettime(CLOCK_MONOTONIC, &t);
+     return uint64_t(t.tv_sec) * 1000 + uint64_t(t.tv_nsec) / 1000000;
+ }
++// The performance counter as modern Windows has it: 10 MHz (100 ns ticks) since boot. Code written for Windows relies on
++// that headroom - e.g. counter * 1000000 / frequency - and with a 1 GHz counter that overflowed 64 bits after about
++// 2.5 hours of uptime: AMD's frame generation pacing then waited for a garbage target time and presents stalled.
+ WINAPI int k_QueryPerformanceCounter(int64_t* c) {
+     timespec t;
+     clock_gettime(CLOCK_MONOTONIC, &t);
+-    *c = int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
++    *c = int64_t(t.tv_sec) * 10000000 + t.tv_nsec / 100;
+     return 1;
+ }
+-WINAPI int k_QueryPerformanceFrequency(int64_t* f) { return *f = 1000000000, 1; }
++WINAPI int k_QueryPerformanceFrequency(int64_t* f) { return *f = 10000000, 1; }
+ WINAPI void k_GetSystemTimeAsFileTime(uint64_t* ft) {
+     timespec t;
+     clock_gettime(CLOCK_REALTIME, &t);
+@@ -242,7 +247,7 @@ WINAPI int k_MultiByteToWideChar(uint32_t, uint32_t, const char* s, int len, cha
+     std::u16string w = utf8ToUtf16(s, len);
+     if (len < 0) w += u'\0';
+     if (!outLen) return int(w.size());
+-    if (int(w.size()) > outLen) return lastError() = 122, 0; // (ERROR_INSUFFICIENT_BUFFER)
++    if (int(w.size()) > outLen) return lastError() = trace::refused(__func__, __LINE__, 122), 0; // (ERROR_INSUFFICIENT_BUFFER)
+     std::memcpy(out, w.data(), w.size() * 2);
+     return int(w.size());
+ }
+@@ -251,7 +256,7 @@ WINAPI int k_WideCharToMultiByte(uint32_t, uint32_t, const char16_t* s, int len,
+     if (len < 0) n += '\0';
+     if (usedDefault) *usedDefault = 0;
+     if (!outLen) return int(n.size());
+-    if (int(n.size()) > outLen) return lastError() = 122, 0;
++    if (int(n.size()) > outLen) return lastError() = trace::refused(__func__, __LINE__, 122), 0;
+     std::memcpy(out, n.data(), n.size());
+     return int(n.size());
+ }
+@@ -273,11 +278,13 @@ WINAPI void k_AcquireSRWLockExclusive(void* lock) {
+     auto* w = static_cast<std::atomic<uint32_t>*>(lock);
+     uint32_t c = 0;
+     if (w->compare_exchange_strong(c, 1)) return;
++    trace::record("srw-contended %p", lock);
+     if (c != 2) c = w->exchange(2);
+     while (c != 0) {
+         futex(lock, FUTEX_WAIT_PRIVATE, 2);
+         c = w->exchange(2);
+     }
++    trace::record("srw-acquired %p", lock);
+ }
+ WINAPI void k_ReleaseSRWLockExclusive(void* lock) {
+     auto* w = static_cast<std::atomic<uint32_t>*>(lock);
+@@ -286,21 +293,28 @@ WINAPI void k_ReleaseSRWLockExclusive(void* lock) {
+ WINAPI int k_SleepConditionVariableSRW(void* cv, void* lock, uint32_t ms, uint32_t) {
+     auto* seq = static_cast<std::atomic<uint32_t>*>(cv);
+     const uint32_t s = seq->load();
++    trace::record("cv-wait %p lock %p timeout %u", cv, lock, ms);
+     k_ReleaseSRWLockExclusive(lock);
++    bool timedOut = false;
+     if (ms == 0xffffffffu) {
+         futex(cv, FUTEX_WAIT_PRIVATE, s);
+     } else {
+         timespec t{long(ms / 1000), long(ms % 1000) * 1000000};
+-        syscall(SYS_futex, cv, FUTEX_WAIT_PRIVATE, s, &t, nullptr, 0);
++        timedOut = syscall(SYS_futex, cv, FUTEX_WAIT_PRIVATE, s, &t, nullptr, 0) == -1 && errno == ETIMEDOUT;
+     }
+     k_AcquireSRWLockExclusive(lock);
++    trace::record("cv-wait %p %s", cv, timedOut ? "timed out" : "woken");
++    // as on Windows: FALSE with ERROR_TIMEOUT when the time ran out (spurious wake-ups return TRUE, as allowed there)
++    if (timedOut) return lastError() = 1460, 0;
+     return 1;
+ }
+ WINAPI void k_WakeAllConditionVariable(void* cv) {
++    trace::record("cv-wake-all %p", cv);
+     static_cast<std::atomic<uint32_t>*>(cv)->fetch_add(1);
+     futex(cv, FUTEX_WAKE_PRIVATE, INT_MAX);
+ }
+ WINAPI void k_WakeConditionVariable(void* cv) {
++    trace::record("cv-wake %p", cv);
+     static_cast<std::atomic<uint32_t>*>(cv)->fetch_add(1);
+     futex(cv, FUTEX_WAKE_PRIVATE, 1);
+ }
+@@ -417,6 +431,30 @@ WINAPI void c_CxxThrowException(void*, void*) { die("a C++ exception was thrown
+ WINAPI int c_frame_handler(void*, void*, void*, void*) { return 1; } // (ExceptionContinueSearch: never called without SEH)
+ WINAPI void c_std_terminate() { die("std::terminate in AMD's DLL"); }
+ WINAPI int c_purecall() { die("a pure virtual call in AMD's DLL"); }
++// (frame generation: the current exception, for its catch blocks - never set, as nothing is thrown through here)
++thread_local void* currentException = nullptr;
++thread_local void* currentExceptionContext = nullptr;
++WINAPI void** c_current_exception() { return &currentException; }
++WINAPI void** c_current_exception_context() { return &currentExceptionContext; }
++// USER32 for the frame generation swapchain's window and monitor checks. A Vulkan swapchain here has no Win32 window: no
++// window is found (EnumWindows lists none), window queries fail as for a stale HWND, and the rectangle helpers are real.
++struct WinRect { int32_t left, top, right, bottom; };
++struct WinPoint { int32_t x, y; };
++WINAPI int u_EnumWindows(void*, intptr_t) { return 1; }
++WINAPI uint32_t u_GetWindowThreadProcessId(void*, uint32_t* pid) { if (pid) *pid = 0; return 0; }
++WINAPI int u_IsWindowVisible(void*) { return 0; }
++WINAPI int u_GetClientRect(void*, WinRect* r) { if (r) *r = {}; return 0; }
++WINAPI int u_ClientToScreen(void*, WinPoint*) { return 0; }
++WINAPI void* u_MonitorFromWindow(void*, uint32_t) { return nullptr; }
++WINAPI int u_GetMonitorInfoW(void*, void*) { return 0; }
++WINAPI int u_OffsetRect(WinRect* r, int32_t dx, int32_t dy) {
++    if (!r) return 0;
++    r->left += dx, r->right += dx, r->top += dy, r->bottom += dy;
++    return 1;
++}
++WINAPI int u_EqualRect(const WinRect* a, const WinRect* b) {
++    return a && b && a->left == b->left && a->top == b->top && a->right == b->right && a->bottom == b->bottom;
++}
+ WINAPI void c_type_info_destroy_list(void*) {}
+ struct StdExceptionData {
+     const char* what;
+@@ -544,8 +582,8 @@ WINAPI int c_stdio_common_vswprintf_s(uint64_t, char16_t* buf, size_t count, con
+ 
+ // ---- MSVCP140: std::mutex's in-place storage (a pthread mutex in it), the error throwers
+ WINAPI void p_Mtx_init_in_situ(void* m, int) { pthread_mutex_init(static_cast<pthread_mutex_t*>(m), nullptr); }
+-WINAPI int p_Mtx_lock(void* m) { return pthread_mutex_lock(static_cast<pthread_mutex_t*>(m)), 0; }
+-WINAPI int p_Mtx_unlock(void* m) { return pthread_mutex_unlock(static_cast<pthread_mutex_t*>(m)), 0; }
++WINAPI int p_Mtx_lock(void* m) { trace::record("mtx-lock %p", m); pthread_mutex_lock(static_cast<pthread_mutex_t*>(m)); trace::record("mtx-held %p", m); return 0; }
++WINAPI int p_Mtx_unlock(void* m) { trace::record("mtx-unlock %p", m); return pthread_mutex_unlock(static_cast<pthread_mutex_t*>(m)), 0; }
+ WINAPI void p_Throw_Cpp_error(int code) { die(("std::_Throw_Cpp_error(" + std::to_string(code) + ")").c_str()); }
+ WINAPI void p_Xlength_error(const char* s) { die((std::string("std::length_error: ") + (s ? s : "")).c_str()); }
+ WINAPI void p_Xout_of_range(const char* s) { die((std::string("std::out_of_range: ") + (s ? s : "")).c_str()); }
+@@ -619,6 +657,14 @@ const std::map<std::string, void*>& table() {
+         F("api-ms-win-crt-stdio-l1-1-0.dll", "__stdio_common_vswprintf_s", c_stdio_common_vswprintf_s),
+         F("vcruntime140.dll", "_CxxThrowException", c_CxxThrowException), F("vcruntime140.dll", "__C_specific_handler", c_frame_handler),
+         F("vcruntime140_1.dll", "__CxxFrameHandler4", c_frame_handler), F("vcruntime140.dll", "__std_terminate", c_std_terminate),
++        F("api-ms-win-crt-runtime-l1-1-0.dll", "terminate", c_std_terminate),
++        F("vcruntime140.dll", "__current_exception", c_current_exception),
++        F("vcruntime140.dll", "__current_exception_context", c_current_exception_context),
++        F("user32.dll", "EnumWindows", u_EnumWindows), F("user32.dll", "GetWindowThreadProcessId", u_GetWindowThreadProcessId),
++        F("user32.dll", "IsWindowVisible", u_IsWindowVisible), F("user32.dll", "GetClientRect", u_GetClientRect),
++        F("user32.dll", "ClientToScreen", u_ClientToScreen), F("user32.dll", "MonitorFromWindow", u_MonitorFromWindow),
++        F("user32.dll", "GetMonitorInfoW", u_GetMonitorInfoW), F("user32.dll", "OffsetRect", u_OffsetRect),
++        F("user32.dll", "EqualRect", u_EqualRect),
+         F("vcruntime140.dll", "_purecall", c_purecall), F("vcruntime140.dll", "__std_type_info_destroy_list", c_type_info_destroy_list),
+         F("vcruntime140.dll", "__std_exception_copy", c_std_exception_copy),
+         F("vcruntime140.dll", "__std_exception_destroy", c_std_exception_destroy),
+diff --git a/src/win32_runtime.cpp b/src/win32_runtime.cpp
+index 9605207..f931faf 100644
+--- a/src/win32_runtime.cpp
++++ b/src/win32_runtime.cpp
+@@ -22,13 +22,15 @@
+ #include <thread>
+ #include <unordered_map>
+ 
++#include "trace.h"
++
+ #define WINAPI __attribute__((ms_abi))
+ 
+ namespace ffxvk {
+ namespace {
+ 
+ constexpr uint32_t invalidHandle = 6, invalidParameter = 87, notEnoughMemory = 8,
+-                   notSupported = 50;
++                   notSupported = 50, alreadyExists = 183;
+ constexpr uint32_t infinite = 0xffffffffu, waitFailed = 0xffffffffu, waitTimeout = 258;
+ 
+ struct Handle {
+@@ -57,39 +59,66 @@ void* insert(const std::shared_ptr<Handle>& object) {
+     return reinterpret_cast<void*>(id);
+ }
+ 
++// Named events, as on Windows within one process: opening an existing name yields another handle to the same
++// object (and ERROR_ALREADY_EXISTS). Weak, so the name dies with its last handle. Guarded by handlesMutex.
++std::unordered_map<std::u16string, std::weak_ptr<Handle>> namedEvents;
++
+ std::shared_ptr<Handle> lookup(void* handle) {
+     std::lock_guard lock(handlesMutex);
+     const auto found = handles.find(reinterpret_cast<uintptr_t>(handle));
+-    return found == handles.end() ? nullptr : found->second;
++    if (found == handles.end()) {
++        // Loud on purpose: a caller that ignores the failure would otherwise spin with no synchronization at all.
++        trace::record("handle %p: invalid", handle);
++        return nullptr;
++    }
++    return found->second;
+ }
+ 
+ WINAPI void* localAlloc(uint32_t flags, size_t size) {
+     // LMEM_MOVEABLE requires a separate movable-memory API; these DLLs use fixed blocks.
+-    if (flags & ~0x40u) return lastError() = notSupported, nullptr;
++    if (flags & ~0x40u) return lastError() = trace::refused(__func__, __LINE__, notSupported), nullptr;
+     void* p = (flags & 0x40) ? std::calloc(1, size ? size : 1) : std::malloc(size ? size : 1);
+-    if (!p) lastError() = notEnoughMemory;
++    if (!p) lastError() = trace::refused(__func__, __LINE__, notEnoughMemory);
+     return p;
+ }
+ 
+ WINAPI void* createEvent(void* security, int manualReset, int initialState, const char16_t* name) {
+-    // Named interprocess objects and inheritable handles have no native-host equivalent.
+-    if (security || (name && *name)) return lastError() = notSupported, nullptr;
++    // Inheritable handles and security descriptors have no native-host equivalent; names are process-local.
++    if (security) return lastError() = trace::refused(__func__, __LINE__, notSupported), nullptr;
+     try {
+-        auto object = std::make_shared<Handle>(Handle::event);
+-        object->manualReset = manualReset != 0;
+-        object->signaled = initialState != 0;
++        std::shared_ptr<Handle> object;
++        bool existed = false;
++        if (name && *name) {
++            const std::u16string key(name);
++            std::lock_guard lock(handlesMutex);
++            auto& slot = namedEvents[key];
++            object = slot.lock();
++            existed = object != nullptr;
++            if (!object) {
++                object = std::make_shared<Handle>(Handle::event);
++                object->manualReset = manualReset != 0;
++                object->signaled = initialState != 0;
++                slot = object;
++            }
++        } else {
++            object = std::make_shared<Handle>(Handle::event);
++            object->manualReset = manualReset != 0;
++            object->signaled = initialState != 0;
++        }
+         void* handle = insert(object);
+-        if (!handle) lastError() = notEnoughMemory;
+-        else lastError() = 0;
++        if (!handle) lastError() = trace::refused(__func__, __LINE__, notEnoughMemory);
++        else lastError() = existed ? alreadyExists : 0;   // Windows ignores the reset/initial flags when the name existed
++        trace::record("event-create h%p%s", handle, existed ? " (existing name)" : "");
+         return handle;
+     } catch (const std::bad_alloc&) {
+-        return lastError() = notEnoughMemory, nullptr;
++        return lastError() = trace::refused(__func__, __LINE__, notEnoughMemory), nullptr;
+     }
+ }
+ 
+ WINAPI int setEvent(void* handle) {
+     const auto object = lookup(handle);
+-    if (!object || object->kind != Handle::event) return lastError() = invalidHandle, 0;
++    if (!object || object->kind != Handle::event) return lastError() = trace::refused(__func__, __LINE__, invalidHandle), 0;
++    trace::record("event-set h%p", handle);
+     std::lock_guard lock(object->mutex);
+     object->signaled = true;
+     if (object->manualReset) object->changed.notify_all();
+@@ -99,7 +128,8 @@ WINAPI int setEvent(void* handle) {
+ 
+ WINAPI int resetEvent(void* handle) {
+     const auto object = lookup(handle);
+-    if (!object || object->kind != Handle::event) return lastError() = invalidHandle, 0;
++    if (!object || object->kind != Handle::event) return lastError() = trace::refused(__func__, __LINE__, invalidHandle), 0;
++    trace::record("event-reset h%p", handle);
+     std::lock_guard lock(object->mutex);
+     object->signaled = false;
+     return 1;
+@@ -107,18 +137,22 @@ WINAPI int resetEvent(void* handle) {
+ 
+ WINAPI uint32_t waitForSingleObject(void* handle, uint32_t timeout) {
+     const auto object = lookup(handle);
+-    if (!object) return lastError() = invalidHandle, waitFailed;
++    if (!object) return lastError() = trace::refused(__func__, __LINE__, invalidHandle), waitFailed;
++    trace::record("wait-object h%p timeout %u%s", handle, timeout, object->kind == Handle::thread ? " (thread)" : "");
+     std::unique_lock lock(object->mutex);
+     if (timeout == infinite) object->changed.wait(lock, [&] { return object->signaled; });
+-    else if (!object->changed.wait_for(lock, std::chrono::milliseconds(timeout), [&] { return object->signaled; }))
++    else if (!object->changed.wait_for(lock, std::chrono::milliseconds(timeout), [&] { return object->signaled; })) {
++        trace::record("wait-object h%p timed out", handle);
+         return waitTimeout;
++    }
+     if (object->kind == Handle::event && !object->manualReset) object->signaled = false;
++    trace::record("wait-object h%p done", handle);
+     return 0;
+ }
+ 
+ WINAPI int closeHandle(void* handle) {
+     std::lock_guard lock(handlesMutex);
+-    if (!handles.erase(reinterpret_cast<uintptr_t>(handle))) return lastError() = invalidHandle, 0;
++    if (!handles.erase(reinterpret_cast<uintptr_t>(handle))) return lastError() = trace::refused(__func__, __LINE__, invalidHandle), 0;
+     // Running threads and existing waiters retain shared ownership of the state.
+     return 1;
+ }
+@@ -140,7 +174,9 @@ void* startThread(void* raw) {
+         object->started = true;
+         object->changed.notify_all();
+     }
++    trace::record("thread-start entry %p", reinterpret_cast<void*>(start->entry));
+     const uint32_t code = start->entry(start->argument);
++    trace::record("thread-exit %u", code);
+     {
+         std::lock_guard lock(object->mutex);
+         object->exitCode = code;
+@@ -153,13 +189,13 @@ void* startThread(void* raw) {
+ WINAPI void* createThread(void* security, size_t stackSize, ThreadEntry entry, void* argument,
+                           uint32_t flags, uint32_t* threadId) {
+     // CREATE_SUSPENDED cannot be represented by a normally running pthread.
+-    if (security || flags) return lastError() = notSupported, nullptr;
+-    if (!entry) return lastError() = invalidParameter, nullptr;
++    if (security || flags) return lastError() = trace::refused(__func__, __LINE__, notSupported), nullptr;
++    if (!entry) return lastError() = trace::refused(__func__, __LINE__, invalidParameter), nullptr;
+     try {
+         auto object = std::make_shared<Handle>(Handle::thread);
+         auto start = std::make_unique<ThreadStart>(ThreadStart{object, entry, argument});
+         pthread_attr_t attr;
+-        if (pthread_attr_init(&attr)) return lastError() = notEnoughMemory, nullptr;
++        if (pthread_attr_init(&attr)) return lastError() = trace::refused(__func__, __LINE__, notEnoughMemory), nullptr;
+         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+         if (stackSize) {
+             const size_t page = size_t(sysconf(_SC_PAGESIZE));
+@@ -167,20 +203,20 @@ WINAPI void* createThread(void* security, size_t stackSize, ThreadEntry entry, v
+             if (minimum > std::numeric_limits<size_t>::max() - page + 1 ||
+                 pthread_attr_setstacksize(&attr, (minimum + page - 1) / page * page)) {
+                 pthread_attr_destroy(&attr);
+-                return lastError() = invalidParameter, nullptr;
++                return lastError() = trace::refused(__func__, __LINE__, invalidParameter), nullptr;
+             }
+         }
+         void* handle = insert(object);
+         if (!handle) {
+             pthread_attr_destroy(&attr);
+-            return lastError() = notEnoughMemory, nullptr;
++            return lastError() = trace::refused(__func__, __LINE__, notEnoughMemory), nullptr;
+         }
+         pthread_t native;
+         const int error = pthread_create(&native, &attr, startThread, start.get());
+         pthread_attr_destroy(&attr);
+         if (error) {
+             closeHandle(handle);
+-            return lastError() = notEnoughMemory, nullptr;
++            return lastError() = trace::refused(__func__, __LINE__, notEnoughMemory), nullptr;
+         }
+         start.release();
+         std::unique_lock lock(object->mutex);
+@@ -188,14 +224,14 @@ WINAPI void* createThread(void* security, size_t stackSize, ThreadEntry entry, v
+         if (threadId) *threadId = object->tid;
+         return handle;
+     } catch (const std::bad_alloc&) {
+-        return lastError() = notEnoughMemory, nullptr;
++        return lastError() = trace::refused(__func__, __LINE__, notEnoughMemory), nullptr;
+     }
+ }
+ 
+ WINAPI int getExitCodeThread(void* handle, uint32_t* code) {
+     const auto object = lookup(handle);
+-    if (!object || object->kind != Handle::thread) return lastError() = invalidHandle, 0;
+-    if (!code) return lastError() = invalidParameter, 0;
++    if (!object || object->kind != Handle::thread) return lastError() = trace::refused(__func__, __LINE__, invalidHandle), 0;
++    if (!code) return lastError() = trace::refused(__func__, __LINE__, invalidParameter), 0;
+     std::lock_guard lock(object->mutex);
+     *code = object->signaled ? object->exitCode : 259; // STILL_ACTIVE
+     return 1;
+@@ -211,15 +247,16 @@ uint32_t currentOrHandleTid(void* handle) {
+ 
+ WINAPI int setThreadPriority(void* handle, int priority) {
+     const uint32_t tid = currentOrHandleTid(handle);
+-    if (!tid) return lastError() = invalidHandle, 0;
++    if (!tid) return lastError() = trace::refused(__func__, __LINE__, invalidHandle), 0;
+     // Win32 priority classes have no exact Linux equivalent; nice preserves the direction.
+     int niceValue;
+     if (priority == -15) niceValue = 19; // THREAD_PRIORITY_IDLE
+     else if (priority == 15) niceValue = -20; // THREAD_PRIORITY_TIME_CRITICAL
+     else if (priority >= -2 && priority <= 2) niceValue = -priority * 5;
+-    else return lastError() = invalidParameter, 0;
++    else return lastError() = trace::refused(__func__, __LINE__, invalidParameter), 0;
+     if (setpriority(PRIO_PROCESS, id_t(tid), niceValue) != 0)
+-        return lastError() = errno == EPERM || errno == EACCES ? 5 : invalidParameter, 0;
++        // EPERM: raising priority (nice < 0) needs CAP_SYS_NICE or an RLIMIT_NICE allowance; reported once
++        return lastError() = trace::refused(__func__, __LINE__, errno == EPERM || errno == EACCES ? 5u : invalidParameter), 0;
+     return 1;
+ }
+ 
+@@ -246,7 +283,66 @@ WINAPI int32_t setThreadDescription(void* handle, const char16_t* description) {
+     return wrote && closed ? 0 : int32_t(0x80004005u);
+ }
+ 
+-struct CriticalSection { std::recursive_mutex mutex; };
++// A CRITICAL_SECTION: recursive, and fair (FIFO tickets). A plain mutex is not: AMD's frame generation polls with
++// Enter/LeaveCriticalSection in a tight loop that never yields, and on Linux the polling thread re-acquired the section
++// before a woken waiter could, starving the thread that had to make progress (presents stalled for good).
++std::string threadName(pid_t tid) {
++    if (!tid) return "none";
++    char name[32] = {};
++    if (FILE* file = std::fopen(("/proc/self/task/" + std::to_string(tid) + "/comm").c_str(), "r")) {
++        if (!std::fgets(name, sizeof name, file)) name[0] = 0;
++        std::fclose(file);
++    }
++    std::string text(name);
++    if (!text.empty() && text.back() == '\n') text.pop_back();
++    return text.empty() ? "?" : text;
++}
++
++struct CriticalSection {
++    std::mutex mutex;
++    std::condition_variable turn;
++    uint64_t nextTicket = 0;
++    uint64_t serving = 0;
++    pid_t owner = 0;
++    uint32_t depth = 0;
++
++    void lock() {
++        const pid_t self = pid_t(syscall(SYS_gettid));
++        std::unique_lock guard(mutex);
++        if (owner == self) { ++depth; return; }
++        const uint64_t ticket = nextTicket++;
++        if (serving != ticket) {
++            trace::record("cs-contended %p", static_cast<void*>(this));
++            bool reported = false;
++            while (!turn.wait_for(guard, std::chrono::seconds(2), [&] { return serving == ticket; })) {
++                if (!reported) {   // diagnostics for a stuck section: who holds it and how deep
++                    reported = true;
++                    std::fprintf(stderr, "ffxvk: critical section %p: thread %d (%s) waiting >2 s; owner %d (%s) depth %u, "
++                        "serving %llu, ticket %llu, next %llu\n", static_cast<void*>(this), int(self), threadName(self).c_str(),
++                        int(owner), threadName(owner).c_str(), depth, (unsigned long long)serving,
++                        (unsigned long long)ticket, (unsigned long long)nextTicket);
++                }
++            }
++            trace::record("cs-acquired %p", static_cast<void*>(this));
++        }
++        owner = self;
++        depth = 1;
++    }
++    void unlock() {
++        std::lock_guard guard(mutex);
++        const pid_t self = pid_t(syscall(SYS_gettid));
++        if (owner != self || depth == 0) {
++            // Windows leaves this undefined; report it instead of corrupting the section silently
++            std::fprintf(stderr, "ffxvk: critical section %p: LeaveCriticalSection by %d (%s), owner %d (%s), depth %u\n",
++                static_cast<void*>(this), int(self), threadName(self).c_str(), int(owner), threadName(owner).c_str(), depth);
++            if (depth == 0) return;
++        }
++        if (--depth) return;
++        owner = 0;
++        ++serving;
++        turn.notify_all();
++    }
++};
+ CriticalSection* criticalSection(void* storage) {
+     CriticalSection* pointer;
+     std::memcpy(&pointer, storage, sizeof pointer);
+@@ -259,8 +355,8 @@ WINAPI void initializeCriticalSection(void* storage) {
+     const int32_t unlocked = -1;
+     std::memcpy(static_cast<char*>(storage) + 8, &unlocked, sizeof unlocked);
+ }
+-WINAPI void enterCriticalSection(void* storage) { criticalSection(storage)->mutex.lock(); }
+-WINAPI void leaveCriticalSection(void* storage) { criticalSection(storage)->mutex.unlock(); }
++WINAPI void enterCriticalSection(void* storage) { criticalSection(storage)->lock(); }
++WINAPI void leaveCriticalSection(void* storage) { criticalSection(storage)->unlock(); }
+ WINAPI void deleteCriticalSection(void* storage) {
+     delete criticalSection(storage);
+     std::memset(storage, 0, 40);
+diff --git a/tests/win32_runtime.cpp b/tests/win32_runtime.cpp
+index bf59c65..04e94d2 100644
+--- a/tests/win32_runtime.cpp
++++ b/tests/win32_runtime.cpp
+@@ -76,7 +76,19 @@ int main() {
+     assert(wait(manual, 0) == 0 && wait(manual, 0) == 0);
+     assert(resetEvent(manual));
+     assert(wait(manual, 0) == 258);
+-    assert(!createEvent(nullptr, 0, 0, u"named") && ffxvk::lastError() == 50);
++    // Named events (AMD's frame-generation swapchain names all three of its events): created, then shared by name
++    void* named = createEvent(nullptr, 0, 0, u"named");
++    assert(named && ffxvk::lastError() == 0);
++    void* again = createEvent(nullptr, 1, 1, u"named");   // existing name: same object, flags ignored
++    assert(again && again != named && ffxvk::lastError() == 183);
++    assert(wait(again, 0) == 258);
++    assert(setEvent(named) && wait(again, 0) == 0 && wait(named, 0) == 258);   // one auto-reset object
++    assert(close(named) && close(again));
++    void* fresh = createEvent(nullptr, 0, 1, u"named");   // the name died with its last handle
++    assert(fresh && ffxvk::lastError() == 0 && wait(fresh, 0) == 0);
++    assert(close(fresh));
++    int security = 0;
++    assert(!createEvent(&security, 0, 0, nullptr) && ffxvk::lastError() == 50);
+ 
+     Job job{manual};
+     uint32_t tid = 0;
+diff --git a/third_party/ffx/README b/third_party/ffx/README
+index 3ba1e74..93f1c04 100644
+--- a/third_party/ffx/README
++++ b/third_party/ffx/README
+@@ -1,3 +1,3 @@
+ AMD FSR SDK v2.4.0's public API headers (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK,
+-Kits/FidelityFX/api/include and upscalers/include - the same layout here, their includes relative), unmodified: MIT, each file's header.
++Kits/FidelityFX/api/include, upscalers/include and framegeneration/include (MIT-listed in the SDK licence) - the same layout here, their includes relative), unmodified: MIT, each file's header.
+ The signed DLLs themselves are not here (AMD's binary-only licence).
+diff --git a/third_party/ffx/framegeneration/include/ffx_framegeneration.h b/third_party/ffx/framegeneration/include/ffx_framegeneration.h
+new file mode 100644
+index 0000000..823a3b4
+--- /dev/null
++++ b/third_party/ffx/framegeneration/include/ffx_framegeneration.h
+@@ -0,0 +1,299 @@
++// This file is part of the FidelityFX SDK.
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// 
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files(the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions :
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++#pragma once
++
++#include "../../api/include/ffx_api.h"
++#include "ffx_framegeneration_api_types.h"
++
++#define FFX_FRAMEGENERATION_VERSION_MAJOR 4
++#define FFX_FRAMEGENERATION_VERSION_MINOR 0
++#define FFX_FRAMEGENERATION_VERSION_PATCH 2
++
++#define FFX_FRAMEGENERATION_MAKE_VERSION(major, minor, patch) (((major) << 22) | ((minor) << 12) | (patch))
++#define FFX_FRAMEGENERATION_VERSION                           FFX_FRAMEGENERATION_MAKE_VERSION(FFX_FRAMEGENERATION_VERSION_MAJOR, FFX_FRAMEGENERATION_VERSION_MINOR, FFX_FRAMEGENERATION_VERSION_PATCH)
++
++#define FFX_FRAMEGENERATION_PREPARE_REPLACEMENT_SUFFIX "PrepareV2"
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++enum FfxApiCreateContextFramegenerationFlags
++{
++    FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT             = (1 << 0),  ///< A bit indicating that async compute workloads should be supported. Enables generation work on async compute queues.
++    FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS  = (1 << 1),  ///< A bit indicating if the motion vectors are rendered at display resolution.
++    FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION = (1 << 2),  ///< A bit indicating that the motion vectors have the jittering pattern applied to them.
++    FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED                     = (1 << 3),  ///< A bit indicating that the input depth buffer data provided is inverted [1..0].
++    FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE                     = (1 << 4),  ///< A bit indicating that the input depth buffer data provided is using an infinite far plane.
++    FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE                 = (1 << 5),  ///< A bit indicating if the input color data provided to all inputs is using a high-dynamic range.
++    FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING                     = (1 << 6),  ///< A bit indicating that the runtime should check some API values and report issues.
++};
++
++enum FfxApiDispatchFramegenerationFlags
++{
++    FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES       = (1 << 0),  ///< A bit indicating that the debug tear lines will be drawn to the generated output.
++    FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS = (1 << 1),  ///< A bit indicating that the debug reset indicators will be drawn to the generated output.
++    FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW             = (1 << 2),  ///< A bit indicating that the generated output resource will contain debug views with relevant information.
++    FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY = (1 << 3),  ///< A bit indicating that the context should only run frame interpolation and not modify the swapchain.
++    FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES     = (1 << 4),  ///< A bit indicating that the debug pacing lines will be drawn to the generated output.
++    FFX_FRAMEGENERATION_FLAG_RESERVED_1                  = (1 << 5),  ///< Reserved for future use.
++    FFX_FRAMEGENERATION_FLAG_RESERVED_2                  = (1 << 6),  ///< Reserved for future use.
++};
++
++enum FfxApiUiCompositionFlags
++{
++    FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_USE_PREMUL_ALPHA                    = (1 << 0),  ///< A bit indicating that we use premultiplied alpha for UI composition.
++    FFX_FRAMEGENERATION_UI_COMPOSITION_FLAG_ENABLE_INTERNAL_UI_DOUBLE_BUFFERING = (1 << 1),  ///< A bit indicating that the swapchain should doublebuffer the UI resource.
++};
++
++#define FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x01)
++struct ffxCreateContextDescFrameGeneration
++{
++    ffxCreateContextDescHeader header;            ///< Description header for frame generation context creation.
++    uint32_t                   flags;             ///< A combination of zero or more values from FfxApiCreateContextFramegenerationFlags.
++    struct FfxApiDimensions2D  displaySize;       ///< The resolution at which both rendered and generated frames will be displayed.
++    struct FfxApiDimensions2D  maxRenderSize;     ///< The maximum rendering resolution.
++    uint32_t                   backBufferFormat;  ///< The surface format for the backbuffer. One of the values from FfxApiSurfaceFormat.
++};
++
++#define FFX_API_CALLBACK_DESC_TYPE_FRAMEGENERATION_PRESENT FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x05)
++typedef struct ffxCallbackDescFrameGenerationPresent
++{
++    ffxDispatchDescHeader header;                 ///< Description header for present callback dispatch.
++    void*                 device;                 ///< The GPU device (ID3D12Device for DX12, VkDevice for Vulkan) passed during context creation.
++    void*                 commandList;            ///< A command list (ID3D12GraphicsCommandList for DX12, VkCommandBuffer for Vulkan) that will be executed before presentation.
++    struct FfxApiResource currentBackBuffer;      ///< Backbuffer image either rendered or generated.
++    struct FfxApiResource currentUI;              ///< UI image for composition if passed. Otherwise empty.
++    struct FfxApiResource outputSwapChainBuffer;  ///< Output image that will be presented.
++    bool                  isGeneratedFrame;       ///< true if this frame is generated, false if rendered.
++    uint64_t              frameID;                ///< Identifier used to select internal resources when async support is enabled. Must increment by exactly one (1) for each frame. Any non-exactly-one difference will reset the frame generation logic.
++} ffxCallbackDescFrameGenerationPresent;
++
++#define FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x03)
++typedef struct ffxDispatchDescFrameGeneration
++{
++    ffxDispatchDescHeader header;                      ///< Description header for frame generation dispatch.
++    void*                 commandList;                 ///< The command list (ID3D12GraphicsCommandList for DX12, VkCommandBuffer for Vulkan) to record frame generation commands.
++    struct FfxApiResource presentColor;                ///< The current presentation color buffer to be used as source for frame generation.
++    struct FfxApiResource outputs[4];                  ///< Output destination targets for generated frames (1 for each frame in numGeneratedFrames).
++    uint32_t              numGeneratedFrames;          ///< The number of frames to generate from the input color target.
++    bool                  reset;                       ///< A boolean value which when set to true, indicates the camera has moved discontinuously and frame generation should reset.
++    uint32_t              backbufferTransferFunction;  ///< The transfer function used to convert frame generation source color data to linear RGB. One of the values from FfxApiBackbufferTransferFunction.
++    float                 minMaxLuminance[2];          ///< Min and max luminance values (in nits), used when converting HDR colors to linear RGB.
++    struct FfxApiRect2D   generationRect;              ///< The area of the backbuffer that should be used for frame generation in case only a part of the screen is active (e.g. due to movie bars).
++    uint64_t              frameID;                     ///< Identifier used to select internal resources when async support is enabled. Must increment by exactly one (1) for each frame. Any non-exactly-one difference will reset the frame generation logic.
++} ffxDispatchDescFrameGeneration;
++
++typedef ffxReturnCode_t (*FfxApiPresentCallbackFunc)(ffxCallbackDescFrameGenerationPresent* params, void* pUserCtx);
++typedef ffxReturnCode_t (*FfxApiFrameGenerationDispatchFunc)(ffxDispatchDescFrameGeneration* params, void* pUserCtx);
++
++#define FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x02)
++struct ffxConfigureDescFrameGeneration
++{
++    ffxConfigureDescHeader            header;                              ///< Description header for frame generation configuration.
++    void*                             swapChain;                           ///< The swapchain to use with frame generation (IDXGISwapChain for DX12, VkSwapchainKHR for Vulkan).
++    FfxApiPresentCallbackFunc         presentCallback;                     ///< Callback function called when finalizing the frame image for presentation and UI composition.
++    void*                             presentCallbackUserContext;          ///< User context pointer to be passed to the present callback function.
++    FfxApiFrameGenerationDispatchFunc frameGenerationCallback;             ///< Callback function called to dispatch frame generation work and generate interpolated frames.
++    void*                             frameGenerationCallbackUserContext;  ///< User context pointer to be passed to the frame generation callback function.
++    bool                              frameGenerationEnabled;              ///< Sets the state of frame generation. Set to false to disable frame generation.
++    bool                              allowAsyncWorkloads;                 ///< Sets the state of async workloads. Set to true to enable generation work on async compute.
++    struct FfxApiResource             HUDLessColor;                        ///< The hudless back buffer image to use for UI extraction from backbuffer resource. May be empty.
++    uint32_t                          flags;                               ///< Zero or combination of flags from FfxApiDispatchFrameGenerationFlags.
++    bool                              onlyPresentGenerated;                ///< Set to true to only present generated frames.
++    struct FfxApiRect2D               generationRect;                      ///< The area of the backbuffer that should be used for generation in case only a part of the screen is used e.g. due to movie bars
++    uint64_t                          frameID;                             ///< Identifier used to select internal resources when async support is enabled. Must increment by exactly one (1) for each frame. Any non-exactly-one difference will reset the frame generation logic.
++};
++
++#pragma FFX_PRAGMA_WARNING_PUSH
++#pragma FFX_PRAGMA_WARNING_DISABLE_DEPRECATIONS
++
++#define FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x04)
++struct FFX_DEPRECATION("ffxDispatchDescFrameGenerationPrepare is deprecated, use ffxDispatchDescFrameGeneration" FFX_FRAMEGENERATION_PREPARE_REPLACEMENT_SUFFIX) ffxDispatchDescFrameGenerationPrepare
++{
++    ffxDispatchDescHeader      header;             ///< Description header for frame generation prepare dispatch.
++    uint64_t                   frameID;            ///< Frame identifier used to select internal resources when async support is enabled. Must increment by exactly one (1) for each frame. Any non-exactly-one difference will reset the frame generation logic.
++    uint32_t                   flags;              ///< Zero or combination of values from FfxApiDispatchFrameGenerationFlags.
++    void*                      commandList;        ///< The command list (ID3D12GraphicsCommandList for DX12, VkCommandBuffer for Vulkan) to record frame generation prepare commands.
++    struct FfxApiDimensions2D  renderSize;         ///< The dimensions used to render game content, dilatedDepth, dilatedMotionVectors are expected to be of ths size.
++    struct FfxApiFloatCoords2D jitterOffset;       ///< The subpixel jitter offset applied to the camera.
++    struct FfxApiFloatCoords2D motionVectorScale;  ///< The scale factor to convert motion vectors to pixel space. Internally: pixelSpaceMV = motionVector * motionVectorScale. Set to renderSize if motion vectors are in UV space [0,1], or to (1.0, 1.0) if motion vectors are already in pixel space. When using display-resolution motion vectors, set to displaySize.
++
++    float                 frameTimeDelta;           ///< Time elapsed in milliseconds since the last frame.
++    bool                  unused_reset;             ///< A (currently unused) boolean value which when set to true, indicates FrameGeneration will be called in reset mode
++    float                 cameraNear;               ///< The distance to the near plane of the camera.
++    float                 cameraFar;                ///< The distance to the far plane of the camera. This is used only used in case of non infinite depth.
++    float                 cameraFovAngleVertical;   ///< The camera angle field of view in the vertical direction (expressed in radians).
++    float                 viewSpaceToMetersFactor;  ///< The scale factor to convert view space units to meters
++    struct FfxApiResource depth;                    ///< The depth buffer data for the current frame.
++    struct FfxApiResource motionVectors;            ///< The motion vector data for the current frame.
++};
++
++#pragma FFX_PRAGMA_WARNING_POP
++
++#define FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION_KEYVALUE FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x06)
++struct ffxConfigureDescFrameGenerationKeyValue
++{
++    ffxConfigureDescHeader header;  ///< Description header for frame generation key-value configuration.
++    uint64_t               key;     ///< Configuration key, member of the FfxApiConfigureFrameGenerationKey enumeration.
++    uint64_t               u64;     ///< Integer value or enum value to set.
++    void*                  ptr;     ///< Pointer value to set or pointer to value to set.
++};
++
++enum FfxApiConfigureFrameGenerationKey
++{
++    FFX_API_CONFIGURE_FRAMEGENERATION_KEY_DEBUG_VIEW_MODE       = 0,  ///< A key to set a debug view mode of display.
++    FFX_API_CONFIGURE_FRAMEGENERATION_KEY_DEBUG_VIEW_FLOW_SCALE = 1,  ///< A key to set a debug view scale for flow resources.
++};
++
++#define FFX_API_QUERY_DESC_TYPE_FRAMEGENERATION_GPU_MEMORY_USAGE FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x07)
++struct ffxQueryDescFrameGenerationGetGPUMemoryUsage
++{
++    ffxQueryDescHeader              header;                         ///< Description header for GPU memory usage query.
++    struct FfxApiEffectMemoryUsage* gpuMemoryUsageFrameGeneration;  ///< Output pointer to receive GPU memory usage information for frame generation.
++};
++
++#define FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION_REGISTERDISTORTIONRESOURCE FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x08)
++//Pass this optional linked struct after ffxConfigureDescFrameGeneration
++struct ffxConfigureDescFrameGenerationRegisterDistortionFieldResource
++{
++    ffxConfigureDescHeader header;           ///< Description header for distortion field resource configuration.
++    struct FfxApiResource  distortionField;  ///< A resource containing distortion offset data. Needs to be 2-component (ie. RG). Read by FG shaders via Sample. Pixel value encodes [UV coordinate of pixel after lens distortion effect - UV coordinate of pixel before lens distortion].
++};
++
++#define FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x09)
++//Pass this optional linked struct at FG context creation to enable app to use different hudlessBackBufferformat (IE.RGBA8_UNORM) from backBufferFormat (IE. BGRA8_UNORM)
++struct ffxCreateContextDescFrameGenerationHudless
++{
++    ffxCreateContextDescHeader header;                   ///< Description header for hudless context creation.
++    uint32_t                   hudlessBackBufferFormat;  ///< The surface format for the hudless back buffer. One of the values from FfxApiSurfaceFormat.
++};
++
++#pragma FFX_PRAGMA_WARNING_PUSH
++#pragma FFX_PRAGMA_WARNING_DISABLE_DEPRECATIONS
++
++#define FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x0a)
++// Link this struct after ffxDispatchDescFrameGenerationPrepare. This is a required input to FSR3.1.4 and FSR3.1.5.
++// These fields are now embedded in ffxDispatchDescFrameGenerationPrepareV2.
++struct FFX_DEPRECATION("ffxDispatchDescFrameGenerationPrepareCameraInfo is deprecated, use ffxDispatchDescFrameGeneration" FFX_FRAMEGENERATION_PREPARE_REPLACEMENT_SUFFIX " instead") ffxDispatchDescFrameGenerationPrepareCameraInfo
++{
++    ffxConfigureDescHeader header;             ///< Description header for camera info configuration.
++    float                  cameraPosition[3];  ///< The camera position in world space.
++    float                  cameraUp[3];        ///< The camera up normalized vector in world space.
++    float                  cameraRight[3];     ///< The camera right normalized vector in world space.
++    float                  cameraForward[3];   ///< The camera forward normalized vector in world space.
++};
++
++#pragma FFX_PRAGMA_WARNING_POP
++
++#define FFX_API_QUERY_DESC_TYPE_FRAMEGENERATION_GPU_MEMORY_USAGE_V2 FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x0b)
++struct ffxQueryDescFrameGenerationGetGPUMemoryUsageV2
++{
++    ffxQueryDescHeader              header;                         ///< Description header for GPU memory usage query.
++    void*                           device;                         ///< The GPU device. For DX12: pointer to ID3D12Device. For VK: pointer to VkDeviceContext. App needs to fill out before Query() call.
++    struct FfxApiDimensions2D       maxRenderSize;                  ///< The maximum rendering resolution. App needs to fill out before Query() call.
++    struct FfxApiDimensions2D       displaySize;                    ///< The resolution at which both rendered and generated frames will be displayed. App needs to fill out before Query() call.
++    uint32_t                        createFlags;                    ///< Context creation flags. A combination of zero or more values from FfxApiCreateContextFramegenerationFlags. App needs to fill out before Query() call.
++    uint32_t                        dispatchFlags;                  ///< Dispatch flags. A combination of zero or more values from FfxApiDispatchFrameGenerationFlags. App needs to fill out before Query() call.
++    uint32_t                        backBufferFormat;               ///< The surface format for the backbuffer. One of the values from FfxApiSurfaceFormat. App needs to fill out before Query() call.
++    uint32_t                        hudlessBackBufferFormat;        ///< The surface format for HUDLessColor resource if used. One of the values from FfxApiSurfaceFormat. Otherwise set value to FFX_API_SURFACE_FORMAT_UNKNOWN(0). App needs to fill out before Query() call.
++    struct FfxApiEffectMemoryUsage* gpuMemoryUsageFrameGeneration;  ///< Output pointer to receive GPU memory usage information for frame generation. Populated by Query() call.
++};
++
++
++#define FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2 FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x0c)
++
++struct ffxDispatchDescFrameGenerationPrepareV2
++
++{
++    ffxDispatchDescHeader      header;             ///< Description header for frame generation prepare dispatch.
++    uint64_t                   frameID;            ///< Frame identifier used to select internal resources when async support is enabled. Must increment by exactly one (1) for each frame. Any non-exactly-one difference will reset the frame generation logic.
++    uint32_t                   flags;              ///< Zero or combination of values from FfxApiDispatchFrameGenerationFlags.
++    void*                      commandList;        ///< The command list (ID3D12GraphicsCommandList for DX12, VkCommandBuffer for Vulkan) to record frame generation prepare commands.
++    struct FfxApiDimensions2D  renderSize;         ///< The dimensions used to render game content. dilatedDepth and dilatedMotionVectors are expected to be of this size.
++    struct FfxApiFloatCoords2D jitterOffset;       ///< The subpixel jitter offset applied to the camera.
++    struct FfxApiFloatCoords2D motionVectorScale;  ///< The scale factor to convert motion vectors to pixel space. Internally: pixelSpaceMV = motionVector * motionVectorScale. Set to renderSize if motion vectors are in UV space [0,1], or to (1.0, 1.0) if motion vectors are already in pixel space. When using display-resolution motion vectors, set to displaySize.
++
++    float                 frameTimeDelta;           ///< Time elapsed in milliseconds since the last frame.
++    bool                  reset;                    ///< A boolean value which when set to true, indicates the camera has moved discontinuously and frame generation should reset its internal state.
++    float                 cameraNear;               ///< The distance to the near plane of the camera.
++    float                 cameraFar;                ///< The distance to the far plane of the camera. This is used only in case of non-infinite depth.
++    float                 cameraFovAngleVertical;   ///< The camera angle field of view in the vertical direction (expressed in radians).
++    float                 viewSpaceToMetersFactor;  ///< The scale factor to convert view space units to meters.
++    struct FfxApiResource depth;                    ///< The depth buffer data for the current frame.
++    struct FfxApiResource motionVectors;            ///< The motion vector data for the current frame.
++
++    float cameraPosition[3];  ///< The camera position in world space.
++    float cameraUp[3];        ///< The camera up normalized vector in world space.
++    float cameraRight[3];     ///< The camera right normalized vector in world space.
++    float cameraForward[3];   ///< The camera forward normalized vector in world space.
++};
++
++#define FFX_API_CALLBACK_DESC_TYPE_FRAMEGENERATION_PRESENT_PREMUL_ALPHA FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x0d)
++// This is a structure that is attached to header.pNext of ffxCallbackDescFrameGenerationPresent
++// Provides whether to use premultiplied alpha blending or not for the UI
++typedef struct ffxCallbackDescFrameGenerationPresentPremulAlpha
++{
++    ffxApiHeader header;          ///< Header for versioning & ABI stability.
++    bool         usePremulAlpha;  ///< Toggles whether UI gets premultiplied alpha blending or not.
++} ffxCallbackDescFrameGenerationPresentPremulAlpha;
++
++/// Callback function for waiting on a named fence to reach a specific value.
++/// @param fenceName The name of the fence to wait on.
++/// @param fenceValueToWaitFor The fence value to wait for.
++/// @return 0 on success, non-zero error code on failure.
++typedef int32_t (*FfxWaitCallbackFunc)(wchar_t* fenceName, uint64_t fenceValueToWaitFor);
++
++#define FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x0e)
++// Pass this linked struct at FG context creation to enable new API features - omitting this will prevent new APIs from functioning.
++struct ffxCreateContextDescFrameGenerationVersion
++{
++    ffxCreateContextDescHeader header;   ///< Description header for frame generation version context creation.
++    uint32_t                   version;  ///< The version of the API the application was built against. This must be set to FFX_FRAMEGENERATION_VERSION.
++};
++
++#define FFX_API_FRAME_GENERATION_CONFIG FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATION, 0x0f)
++/// A structure representing the configuration options to pass to FrameInterpolationSwapChain
++///
++/// @ingroup FfxInterface
++typedef struct FfxFrameGenerationConfig
++{
++    ffxApiHeader                      header;                          ///< Header for versioning & ABI stability.
++    void*                             swapChain;                       ///< The <c><i>FfxSwapchain</i></c> to use with frame interpolation.
++    FfxApiPresentCallbackFunc         presentCallback;                 ///< A UI composition callback to call when finalizing the frame image.
++    void*                             presentCallbackContext;          ///< A pointer to be passed to the UI composition callback.
++    FfxApiFrameGenerationDispatchFunc frameGenerationCallback;         ///< The frame generation callback to use to generate the interpolated frame.
++    void*                             frameGenerationCallbackContext;  ///< A pointer to be passed to the frame generation callback.
++    bool                              frameGenerationEnabled;          ///< Sets the state of frame generation. Set to false to disable frame generation.
++    bool                              allowAsyncWorkloads;             ///< Sets the state of async workloads. Set to true to enable interpolation work on async compute.
++    bool                              allowAsyncPresent;               ///< Sets the state of async presentation (console only). Set to true to enable present from async command queue.
++    struct FfxApiResource             HUDLessColor;                    ///< The hudless back buffer image to use for UI extraction from backbuffer resource.
++    uint32_t                          flags;                           ///< Zero or combination of flags from FfxApiDispatchFrameGenerationFlags.
++    bool                              onlyPresentInterpolated;         ///< Set to true to only present interpolated frame.
++    struct FfxApiRect2D               interpolationRect;               ///< Set the area in the backbuffer that will be interpolated.
++    uint64_t                          frameID;                         ///< A frame identifier used to synchronize resource usage in workloads.
++    bool                              drawDebugPacingLines;            ///< Sets the state of pacing debug lines. Set to true to display debug lines.
++} FfxFrameGenerationConfig;
++
++#if defined(__cplusplus)
++}  // extern "C"
++#endif
+diff --git a/third_party/ffx/framegeneration/include/ffx_framegeneration.hpp b/third_party/ffx/framegeneration/include/ffx_framegeneration.hpp
+new file mode 100644
+index 0000000..a8d495a
+--- /dev/null
++++ b/third_party/ffx/framegeneration/include/ffx_framegeneration.hpp
+@@ -0,0 +1,135 @@
++// This file is part of the FidelityFX SDK.
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++//
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files(the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions :
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++#pragma once
++
++#include "../../api/include/ffx_api.hpp"
++#include "ffx_framegeneration.h"
++
++// Helper types for header initialization. Api definition is in .h file.
++
++namespace ffx
++{
++
++template<>
++struct struct_type<ffxCreateContextDescFrameGeneration> : std::integral_constant<uint64_t, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION>
++{};
++
++struct CreateContextDescFrameGeneration : public InitHelper<ffxCreateContextDescFrameGeneration>
++{};
++
++template<>
++struct struct_type<ffxConfigureDescFrameGeneration> : std::integral_constant<uint64_t, FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION>
++{};
++
++struct ConfigureDescFrameGeneration : public InitHelper<ffxConfigureDescFrameGeneration>
++{};
++
++template<>
++struct struct_type<ffxDispatchDescFrameGeneration> : std::integral_constant<uint64_t, FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION>
++{};
++
++struct DispatchDescFrameGeneration : public InitHelper<ffxDispatchDescFrameGeneration>
++{};
++
++#pragma FFX_PRAGMA_WARNING_PUSH
++#pragma FFX_PRAGMA_WARNING_DISABLE_DEPRECATIONS
++
++template<>
++struct FFX_DEPRECATION("ffxDispatchDescFrameGenerationPrepare is deprecated, use ffxDispatchDescFrameGeneration" FFX_FRAMEGENERATION_PREPARE_REPLACEMENT_SUFFIX) struct_type<ffxDispatchDescFrameGenerationPrepare> : std::integral_constant<uint64_t, FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE>
++{};
++
++struct FFX_DEPRECATION("DispatchDescFrameGenerationPrepare is deprecated, use DispatchDescFrameGeneration" FFX_FRAMEGENERATION_PREPARE_REPLACEMENT_SUFFIX) DispatchDescFrameGenerationPrepare : public InitHelper<ffxDispatchDescFrameGenerationPrepare>
++{};
++
++#pragma FFX_PRAGMA_WARNING_POP
++
++template<>
++struct struct_type<ffxConfigureDescFrameGenerationKeyValue> : std::integral_constant<uint64_t, FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION_KEYVALUE>
++{};
++
++struct ConfigureDescFrameGenerationKeyValue : public InitHelper<ffxConfigureDescFrameGenerationKeyValue>
++{};
++
++template<>
++struct struct_type<ffxQueryDescFrameGenerationGetGPUMemoryUsage> : std::integral_constant<uint64_t, FFX_API_QUERY_DESC_TYPE_FRAMEGENERATION_GPU_MEMORY_USAGE>
++{};
++
++struct QueryDescFrameGenerationGetGPUMemoryUsage : public InitHelper<ffxQueryDescFrameGenerationGetGPUMemoryUsage>
++{};
++
++template<>
++struct struct_type<ffxConfigureDescFrameGenerationRegisterDistortionFieldResource> : std::integral_constant<uint64_t, FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION_REGISTERDISTORTIONRESOURCE>
++{};
++
++struct ConfigureDescFrameGenerationRegisterDistortionFieldResource : public InitHelper<ffxConfigureDescFrameGenerationRegisterDistortionFieldResource>
++{};
++
++template<>
++struct struct_type<ffxCreateContextDescFrameGenerationHudless> : std::integral_constant<uint64_t, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS>
++{};
++
++struct CreateContextDescFrameGenerationHudless : public InitHelper<ffxCreateContextDescFrameGenerationHudless>
++{};
++
++#pragma FFX_PRAGMA_WARNING_PUSH
++#pragma FFX_PRAGMA_WARNING_DISABLE_DEPRECATIONS
++
++template<>
++struct FFX_DEPRECATION("ffxDispatchDescFrameGenerationPrepareCameraInfo is deprecated, use ffxDispatchDescFrameGeneration" FFX_FRAMEGENERATION_PREPARE_REPLACEMENT_SUFFIX) struct_type<ffxDispatchDescFrameGenerationPrepareCameraInfo> : std::integral_constant<uint64_t, FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_CAMERAINFO>
++{};
++
++struct FFX_DEPRECATION("DispatchDescFrameGenerationPrepareCameraInfo is deprecated, use DispatchDescFrameGeneration" FFX_FRAMEGENERATION_PREPARE_REPLACEMENT_SUFFIX) DispatchDescFrameGenerationPrepareCameraInfo : public InitHelper<ffxDispatchDescFrameGenerationPrepareCameraInfo>
++{};
++
++#pragma FFX_PRAGMA_WARNING_POP
++
++template<>
++struct struct_type<ffxQueryDescFrameGenerationGetGPUMemoryUsageV2> : std::integral_constant<uint64_t, FFX_API_QUERY_DESC_TYPE_FRAMEGENERATION_GPU_MEMORY_USAGE_V2>
++{};
++
++struct QueryDescFrameGenerationGetGPUMemoryUsageV2 : public InitHelper<ffxQueryDescFrameGenerationGetGPUMemoryUsageV2>
++{};
++
++template<>
++struct struct_type<ffxDispatchDescFrameGenerationPrepareV2> : std::integral_constant<uint64_t, FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2>
++{};
++
++struct DispatchDescFrameGenerationPrepareV2 : public InitHelper<ffxDispatchDescFrameGenerationPrepareV2>{};
++
++
++template<>
++struct struct_type<ffxCallbackDescFrameGenerationPresentPremulAlpha> : std::integral_constant<uint64_t, FFX_API_CALLBACK_DESC_TYPE_FRAMEGENERATION_PRESENT_PREMUL_ALPHA>
++{};
++
++struct CallbackDescFrameGenerationPresentPremulAlpha : public InitHelper<ffxCallbackDescFrameGenerationPresentPremulAlpha>
++{};
++
++template<>
++struct struct_type<ffxCreateContextDescFrameGenerationVersion> : std::integral_constant<uint64_t, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION>
++{};
++
++struct CreateContextDescFrameGenerationVersion : public InitHelper<ffxCreateContextDescFrameGenerationVersion>
++{};
++
++
++}  // namespace ffx
+diff --git a/third_party/ffx/framegeneration/include/ffx_framegeneration_api_types.h b/third_party/ffx/framegeneration/include/ffx_framegeneration_api_types.h
+new file mode 100644
+index 0000000..e7e514d
+--- /dev/null
++++ b/third_party/ffx/framegeneration/include/ffx_framegeneration_api_types.h
+@@ -0,0 +1,72 @@
++// This file is part of the FidelityFX SDK.
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// 
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files(the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions :
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++#pragma once
++#include "../../api/include/ffx_api_types.h"
++
++/*
++Tuning varianceFactor and safetyMarginInMs Tips:
++Calculation of frame pacing algorithm's next target timestamp: 
++target frametime delta = average Frametime - (variance * varianceFactor) - safetyMarginInMs
++
++Default Tuning uses safetyMarginInMs==0.1ms and varianceFactor==0.1.
++Say Tuning set A uses safetyMarginInMs==0.75ms, and varianceFactor==0.1.
++Say Tuning Set B uses safetyMarginInMs==0.01ms and varianceFactor==0.3.
++
++Example #1 - Actual Game Cutscene. Game's framerate after FG ON during camera pan from normal (19ms avg frametime) to complex (37ms avg frametime over 1 sec) and back to normal scene complexity (19ms avg frametime).
++After the panning is done, 
++- Default Tuning now gets stuck at targeting ~33ms after panning to a complex scene. GPU utilization significantly lower in this case.
++- Tuning Set B and Tuning Set A are able to recover close to ~19ms because of these 2 tuning result in lower "target frametime delta" than Default Tuning. 
++
++However, larger varianceFactor or safetyMarginInMs results in higher variance. As seen in Example #2 below.
++
++Example #2 - FFX_API_FSR sample. Set app fps cap to 33.33ms. Use OCAT to capture 10s at default camera position.
++FSR 3.1.0 FG msbetweenpresents ping-pong between 16.552 (5th-percentile) and 16.832 (95th-percentile). Variance is 0.01116.
++Tuning set A FG msbetweenpresents ping-pong between 15.901 (5th-percentile) and 17.500 (95th-percentile). Variance is 0.057674.
++Tuning Set B FG msbetweenpresents ping-pong between 16.589 (5th-percentile) and 16.971 (95th-percentile). Variance is 0.014452.
++
++| FG output Frames timestamp | n | n+1    | n+2   | n+3    | frame delta n+1 to n+2 | frame delta n+2 to n+3 |
++| -------------------------- | - | ------ | ----- | ------ | ---------------------- | ---------------------- |
++| App real frame presents    | 0 |        | 33.33 |        |                        |                        |
++| Default Tuning             | 0 | 16.552 | 33.33 | 49.882 | 16.778                 | 16.552                 |
++| Tuning Set A               | 0 | 15.901 | 33.33 | 49.231 | 17.429                 | 15.901                 |
++| Tuning Set B               | 0 | 16.589 | 33.33 | 49.919 | 16.741                 | 16.589                 |
++
++Analysis of table data in words:
++Ignoring the cost of FI,
++"Tuning set A"'s "target frametime delta" of 15.901 results in larger frame to frame delta (or in other words larger variance) vs Default tuning.
++"Tuning set B"'s "target frametime delta" of 16.589 results in a bit larger frame to frame delta (or in other words a bit larger variance) vs Default tuning.
++
++TLDR:
++If your game when using FG, frame rate is running at an unexpectedly low frame rate, after gradual transition from rendering complex to easy scene complexity, you could try setting "Tuning Set B" to recover lost FPS at cost of a bit higher variance.
++
++*/
++
++//struct definition matches FfxSwapchainFramePacingTuning
++typedef struct FfxApiSwapchainFramePacingTuning
++{
++    float    safetyMarginInMs;                 ///< Frame pacing sleep time's safety margin in milliseconds. Default is 0.1ms.
++    float    varianceFactor;                   ///< Variance factor for consecutive frame times. Valid range [0.0,1.0], default is 0.1.
++    bool     allowHybridSpin;                  ///< Allows pacing spinlock to sleep. Less precise, but power saving. Default is false.
++    uint32_t hybridSpinTime;                   ///< How long to spin if allowHybridSpin is true, in timer resolution units. Not recommended to go below 2, as it will result in frequent overshoots. Default is 2.
++    bool     allowWaitForSingleObjectOnFence;  ///< Allows WaitForSingleObject instead of spinning for fence value. Default is false.
++} FfxApiSwapchainFramePacingTuning;
+diff --git a/third_party/ffx/framegeneration/include/vk/ffx_api_framegeneration_vk.h b/third_party/ffx/framegeneration/include/vk/ffx_api_framegeneration_vk.h
+new file mode 100644
+index 0000000..8d94a27
+--- /dev/null
++++ b/third_party/ffx/framegeneration/include/vk/ffx_api_framegeneration_vk.h
+@@ -0,0 +1,150 @@
++// This file is part of the FidelityFX SDK.
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// 
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files(the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions :
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++#pragma once
++#include "../../../api/include/vk/ffx_api_vk.h"
++
++#define FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION_MAJOR 4
++#define FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION_MINOR 0
++#define FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION_PATCH 0
++
++#define FFX_FRAMEGENERATION_SWAPCHAIN_VK_MAKE_VERSION(major, minor, patch) (((major) << 22) | ((minor) << 12) | (patch))
++#define FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION FFX_FRAMEGENERATION_SWAPCHAIN_VK_MAKE_VERSION(FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION_MAJOR, FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION_MINOR, FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION_PATCH)
++
++#define FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK, 0x01)
++struct ffxCreateContextDescFrameGenerationSwapChainVK
++{
++    ffxCreateContextDescHeader header;
++    VkPhysicalDevice           physicalDevice;     ///< the physicak device used by the program.
++    VkDevice                   device;             ///< the logical device used by the program.
++    VkSwapchainKHR*            swapchain;          ///< the current swapchain to be replaced. Will be destroyed when the context is created. This can be VK_NULL_HANDLE. Will contain the new swapchain on return.
++    VkAllocationCallbacks*     allocator;          ///< optional allocation callbacks.
++    VkSwapchainCreateInfoKHR   createInfo;         ///< the description of the desired swapchain. If its VkSwapchainCreateInfoKHR::oldSwapchain field isn't VK_NULL_HANDLE, it should be the same as the ffxCreateContextDescFrameGenerationSwapChainVK::swapchain field above.
++    VkQueueInfoFFXAPI          gameQueue;          ///< the main graphics queue, where Present is called.
++    VkQueueInfoFFXAPI          asyncComputeQueue;  ///< A queue with Compute capability.
++    VkQueueInfoFFXAPI          presentQueue;       ///< A queue with Transfer and Present capabilities.
++    VkQueueInfoFFXAPI          imageAcquireQueue;  ///< A queue with no capability required.
++};
++
++#define FFX_API_CONFIGURE_DESC_TYPE_FGSWAPCHAIN_REGISTERUIRESOURCE_VK FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK, 0x02)
++struct ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceVK
++{
++    ffxConfigureDescHeader header;
++    struct FfxApiResource  uiResource;  ///< Resource containing user interface for composition. May be empty.
++    uint32_t               flags;       ///< Zero or combination of values from FfxApiUiCompositionFlags.
++};
++
++#define FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_INTERPOLATIONCOMMANDLIST_VK FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK, 0x03)
++struct ffxQueryDescFrameGenerationSwapChainInterpolationCommandListVK
++{
++    ffxQueryDescHeader header;
++    void** pOutCommandList;  ///< Output command nuffer (VkCommandBuffer) to be used for frame generation dispatch.
++};
++
++#define FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_INTERPOLATIONTEXTURE_VK FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK, 0x04)
++struct ffxQueryDescFrameGenerationSwapChainInterpolationTextureVK
++{
++    ffxQueryDescHeader     header;
++    struct FfxApiResource* pOutTexture;  ///< Output resource in which the frame interpolation result should be placed.
++};
++
++#define FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK, 0x07)
++struct ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK
++{
++    ffxDispatchDescHeader header;
++};
++
++#define FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_VK FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK, 0x08)
++struct ffxConfigureDescFrameGenerationSwapChainKeyValueVK
++{
++    ffxConfigureDescHeader header;
++    uint64_t               key;        ///< Configuration key, member of the FfxApiConfigureFrameGenerationSwapChainKeyVK enumeration.
++    uint64_t               u64;        ///< Integer value or enum value to set.
++    void* ptr;        ///< Pointer to set or pointer to value to set.
++};
++
++//enum value matches enum FfxFrameInterpolationSwapchainConfigureKey
++enum FfxApiConfigureFrameGenerationSwapChainKeyVK
++{
++    FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_WAITCALLBACK = 0,                     ///< Sets FfxWaitCallbackFunc
++    FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING = 2,                ///< Sets FfxApiSwapchainFramePacingTuning casted from ptr
++};
++
++#define FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_GPU_MEMORY_USAGE_VK FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK, 0x09)
++struct ffxQueryFrameGenerationSwapChainGetGPUMemoryUsageVK
++{
++    ffxQueryDescHeader header;
++    struct FfxApiEffectMemoryUsage* gpuMemoryUsageFrameGenerationSwapchain;  ///< Output pointer. Requires an existing swapchain context.
++};
++
++/// Pre-context GPU memory estimate for a Vulkan frame-generation swapchain.
++/// Does not require an ffxContext. Pass the device and the swapchain configuration the application intends to create.
++#define FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_GPU_MEMORY_USAGE_VK_V2 FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK, 0x0b)
++struct ffxQueryFrameGenerationSwapChainGetGPUMemoryUsageVKV2
++{
++    ffxQueryDescHeader              header;                                  ///< Description header for the pre-context GPU memory query.
++    VkDevice                        device;                                  ///< Logical device used to size images. Required.
++    VkPhysicalDevice                physicalDevice;                          ///< Physical device that owns the logical device. Required. Used to select an external provider.
++    struct FfxApiDimensions2D       displaySize;                             ///< Resolution of rendered and generated frames. Required.
++    uint32_t                        backBufferFormat;                        ///< Backbuffer format. One of the values from FfxApiSurfaceFormat. Required.
++    uint32_t                        backBufferCount;                         ///< Number of application backbuffers, from 1 through 6. Required.
++    struct FfxApiDimensions2D       uiResourceSize;                          ///< UI resource resolution. Required when flags requests internal UI double buffering, otherwise ignored.
++    uint32_t                        uiResourceFormat;                        ///< UI resource format. One of the values from FfxApiSurfaceFormat. Required when flags requests internal UI double buffering.
++    uint32_t                        flags;                                   ///< UI composition flags. Zero or a combination of values from FfxApiUiCompositionFlags.
++    uint32_t                        composeOnGameQueue;                      ///< Nonzero when UI composition runs on the game queue. Adds the composition output image.
++    uint32_t                        reserved;                                ///< Must be zero.
++    struct FfxApiEffectMemoryUsage* gpuMemoryUsageFrameGenerationSwapchain;  ///< Output. totalUsageInBytes is the sum of the swapchain images. aliasableUsageInBytes is zero because those images stay live together.
++};
++
++/// Function to get the number of presents. This is useful when using frame interpolation
++typedef uint64_t(*PFN_getLastPresentCountFFXAPI)(VkSwapchainKHR);
++
++/// FFX API specific functions to create and destroy a swapchain
++typedef VkResult(*PFN_vkCreateSwapchainFFXAPI)(VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain, void* pContext);
++typedef void(*PFN_vkDestroySwapchainFFXAPI)(VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator, void* pContext);
++
++#define FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK, 0x05)
++struct ffxQueryDescSwapchainReplacementFunctionsVK
++{
++    ffxQueryDescHeader header;
++    PFN_vkCreateSwapchainFFXAPI   pOutCreateSwapchainFFXAPI;      ///< Replacement of vkCreateSwapchainKHR. Recreates the swapchain in place (for example on resize or vsync toggle); pContext and the returned handle are the existing frame generation swapchain.
++    PFN_vkDestroySwapchainFFXAPI  pOutDestroySwapchainFFXAPI;     ///< Replacement of vkDestroySwapchainKHR. Must be called after the swapchain context is destroyed; pContext is the frame generation swapchain. The handle is invalid afterwards.
++    PFN_vkGetSwapchainImagesKHR   pOutGetSwapchainImagesKHR;      ///< Replacement of vkGetSwapchainImagesKHR.
++    PFN_vkAcquireNextImageKHR     pOutAcquireNextImageKHR;        ///< Replacement of vkAcquireNextImageKHR.
++    PFN_vkQueuePresentKHR         pOutQueuePresentKHR;            ///< Replacement of vkQueuePresentKHR.
++    PFN_vkSetHdrMetadataEXT       pOutSetHdrMetadataEXT;          ///< Replacement of vkSetHdrMetadataEXT.
++    PFN_getLastPresentCountFFXAPI pOutGetLastPresentCountFFXAPI;  ///< Additional function to get the number of times present has been called since the swapchain creation.
++};
++
++#define FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_MODE_VK FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK, 0x10)
++struct ffxCreateContextDescFrameGenerationSwapChainModeVK
++{
++    ffxCreateContextDescHeader header;
++    bool                       composeOnPresentQueue;  ///< flags indicating that composition will happen on the present queue
++};
++
++#define FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_VK FFX_API_MAKE_EFFECT_SUB_ID(FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK, 0x0a)
++struct ffxCreateContextDescFrameGenerationSwapChainVersionVK
++{
++    ffxCreateContextDescHeader header;   ///< Description header for frame generation swapchain version context creation.
++    uint32_t                   version;  ///< The API version the application was built against. This must be set to FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION.
++};
+diff --git a/third_party/ffx/framegeneration/include/vk/ffx_api_framegeneration_vk.hpp b/third_party/ffx/framegeneration/include/vk/ffx_api_framegeneration_vk.hpp
+new file mode 100644
+index 0000000..13da498
+--- /dev/null
++++ b/third_party/ffx/framegeneration/include/vk/ffx_api_framegeneration_vk.hpp
+@@ -0,0 +1,76 @@
++// This file is part of the FidelityFX SDK.
++//
++// Copyright (C) 2026 Advanced Micro Devices, Inc.
++// 
++// Permission is hereby granted, free of charge, to any person obtaining a copy
++// of this software and associated documentation files(the "Software"), to deal
++// in the Software without restriction, including without limitation the rights
++// to use, copy, modify, merge, publish, distribute, sublicense, and /or sell
++// copies of the Software, and to permit persons to whom the Software is
++// furnished to do so, subject to the following conditions :
++//
++// The above copyright notice and this permission notice shall be included in
++// all copies or substantial portions of the Software.
++//
++// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++// THE SOFTWARE.
++
++#pragma once
++
++#include "../../../api/include/vk/ffx_api_vk.hpp"
++#include "ffx_api_framegeneration_vk.h"
++
++// Helper types for header initialization. Api definition is in .h file.
++
++namespace ffx
++{
++
++    template<>
++    struct struct_type<ffxCreateContextDescFrameGenerationSwapChainVK> : std::integral_constant<uint64_t, FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK> {};
++    struct CreateContextDescFrameGenerationSwapChainVK : public InitHelper<ffxCreateContextDescFrameGenerationSwapChainVK> {};
++
++    template<>
++    struct struct_type<ffxCreateContextDescFrameGenerationSwapChainModeVK> : std::integral_constant<uint64_t, FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_MODE_VK> {};
++    struct CreateContextDescFrameGenerationSwapChainModeVK : public InitHelper<ffxCreateContextDescFrameGenerationSwapChainModeVK> {};
++
++    template<>
++    struct struct_type<ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceVK> : std::integral_constant<uint64_t, FFX_API_CONFIGURE_DESC_TYPE_FGSWAPCHAIN_REGISTERUIRESOURCE_VK> {};
++    struct ConfigureDescFrameGenerationSwapChainRegisterUiResourceVK : public InitHelper<ffxConfigureDescFrameGenerationSwapChainRegisterUiResourceVK> {};
++
++    template<>
++    struct struct_type<ffxQueryDescFrameGenerationSwapChainInterpolationCommandListVK> : std::integral_constant<uint64_t, FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_INTERPOLATIONCOMMANDLIST_VK> {};
++    struct QueryDescFrameGenerationSwapChainInterpolationCommandListVK : public InitHelper<ffxQueryDescFrameGenerationSwapChainInterpolationCommandListVK> {};
++
++    template<>
++    struct struct_type<ffxQueryDescFrameGenerationSwapChainInterpolationTextureVK> : std::integral_constant<uint64_t, FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_INTERPOLATIONTEXTURE_VK> {};
++    struct QueryDescFrameGenerationSwapChainInterpolationTextureVK : public InitHelper<ffxQueryDescFrameGenerationSwapChainInterpolationTextureVK> {};
++
++    template<>
++    struct struct_type<ffxQueryDescSwapchainReplacementFunctionsVK> : std::integral_constant<uint64_t, FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK> {};
++    struct QueryDescSwapchainReplacementFunctionsVK : public InitHelper<ffxQueryDescSwapchainReplacementFunctionsVK> {};
++
++    template <>
++    struct struct_type<ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK> : std::integral_constant<uint64_t, FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK> {};
++    struct DispatchDescFrameGenerationSwapChainWaitForPresentsVK : public InitHelper<ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK> {};
++
++    template<>
++    struct struct_type<ffxConfigureDescFrameGenerationSwapChainKeyValueVK> : std::integral_constant<uint64_t, FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_VK> {};
++    struct ConfigureDescFrameGenerationSwapChainKeyValueVK : public InitHelper<ffxConfigureDescFrameGenerationSwapChainKeyValueVK> {};
++
++    template<>
++    struct struct_type<ffxQueryFrameGenerationSwapChainGetGPUMemoryUsageVK> : std::integral_constant<uint64_t, FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_GPU_MEMORY_USAGE_VK> {};
++    struct QueryFrameGenerationSwapChainGetGPUMemoryUsageVK : public InitHelper<ffxQueryFrameGenerationSwapChainGetGPUMemoryUsageVK> {};
++
++    template<>
++    struct struct_type<ffxQueryFrameGenerationSwapChainGetGPUMemoryUsageVKV2> : std::integral_constant<uint64_t, FFX_API_QUERY_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_GPU_MEMORY_USAGE_VK_V2> {};
++    struct QueryFrameGenerationSwapChainGetGPUMemoryUsageVKV2 : public InitHelper<ffxQueryFrameGenerationSwapChainGetGPUMemoryUsageVKV2> {};
++
++    template<>
++    struct struct_type<ffxCreateContextDescFrameGenerationSwapChainVersionVK> : std::integral_constant<uint64_t, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_VK> {};
++    struct CreateContextDescFrameGenerationSwapChainVersionVK : public InitHelper<ffxCreateContextDescFrameGenerationSwapChainVersionVK> {};
++}
 diff --git a/tools/ffxasync.cpp b/tools/ffxasync.cpp
 index 4596a79..432b63c 100644
 --- a/tools/ffxasync.cpp
@@ -106,17 +1917,44 @@ index 4596a79..432b63c 100644
  
          // images (both slots), command buffers, semaphores, the load pipeline
 diff --git a/tools/ffxquery.cpp b/tools/ffxquery.cpp
-index 8266d04..b574f89 100644
+index 8266d04..9af2e32 100644
 --- a/tools/ffxquery.cpp
 +++ b/tools/ffxquery.cpp
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,8 @@
  // Exercise the native SDK/provider path, optionally recording and checking a real upscale.
  #include "ffx_vk_linux.h"
++#include "ffx_framegeneration.h"
++#include "vk/ffx_api_framegeneration_vk.h"
 +#include "fsr4_vulkan_features.h"
  #include "upscale_smoke.h"
  
  #include <atomic>
-@@ -131,7 +132,14 @@ int main(int argc, char** argv) {
+@@ -38,6 +41,7 @@ struct Vulkan {
+ 
+ int main(int argc, char** argv) {
+     bool requireFsr4 = false, dispatch = false, validate = false, computeQueue = false;
++    bool framegen = false;   // --framegen: list the frame generation and its swapchain providers
+     const char* directory = nullptr;
+     const char* output = nullptr;
+     const char* model = nullptr;
+@@ -45,6 +49,7 @@ int main(int argc, char** argv) {
+         const std::string arg = argv[i];
+         if (arg == "--require-fsr4") requireFsr4 = true;
+         else if (arg == "--dispatch") dispatch = true;
++        else if (arg == "--framegen") framegen = true;
+         else if (arg == "--validate") validate = true;
+         else if (arg == "--compute-queue") computeQueue = true;
+         else if (arg == "--output" && i + 1 < argc) { output = argv[++i]; dispatch = true; }
+@@ -53,7 +58,7 @@ int main(int argc, char** argv) {
+         else { std::fprintf(stderr, "unknown or incomplete argument: %s\n", argv[i]); return 2; }
+     }
+     if (!directory) {
+-        std::fprintf(stderr, "ffxquery <SDK DLL directory> [--require-fsr4] [--dispatch] [--validate] [--compute-queue] [--output image.ppm] [--model lite]\n");
++        std::fprintf(stderr, "ffxquery <SDK DLL directory> [--require-fsr4] [--dispatch] [--validate] [--compute-queue] [--output image.ppm] [--model lite] [--framegen]\n");
+         return 2;
+     }
+     Vulkan vk;
+@@ -131,7 +136,14 @@ int main(int argc, char** argv) {
          extensions.push_back(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
          coherent.pNext = f13.pNext; f13.pNext = &coherent;
      }
@@ -131,7 +1969,38 @@ index 8266d04..b574f89 100644
      float priority = 1;
      VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
      q.queueFamilyIndex = family; q.queueCount = 1; q.pQueuePriorities = &priority;
-@@ -163,9 +171,9 @@ int main(int argc, char** argv) {
+@@ -146,6 +158,30 @@ int main(int argc, char** argv) {
+     // (--model lite: FSR 4 Lite, chosen after the load as a program's option would - the driver DLL's second instance)
+     if (model && ffxvkFsr4Model(model) != 0) { std::fprintf(stderr, "ffxvkFsr4Model: %s\n", ffxvkError()); return 1; }
+     VkDeviceContext dc{vk.device, gpu, vkGetDeviceProcAddr};
++    if (framegen) {
++        // Frame generation lives in amd_fidelityfx_framegeneration_vk.dll, loaded by AMD's loader on first use.
++        const std::pair<uint64_t, const char*> kinds[] = {
++            {FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION, "frame generation"},
++            {FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK, "frame generation swapchain"}};
++        for (const auto& [type, label] : kinds) {
++            uint64_t n = 0;
++            ffxQueryDescGetVersions fv{};
++            fv.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
++            fv.createDescType = type;
++            fv.device = &dc; fv.outputCount = &n;
++            ffxReturnCode_t fr = ffxQuery(nullptr, &fv.header);
++            if (fr != FFX_API_RETURN_OK || !n || n > 64) {
++                std::fprintf(stderr, "%s versions query failed: %u (%llu versions)\n", label, fr, (unsigned long long)n); return 1;
++            }
++            std::vector<uint64_t> fids(n);
++            std::vector<const char*> fnames(n);
++            fv.versionIds = fids.data(); fv.versionNames = fnames.data();
++            if (ffxQuery(nullptr, &fv.header) != FFX_API_RETURN_OK) return 1;
++            std::printf("%s:\n", label);
++            for (uint64_t i = 0; i < n; ++i)
++                std::printf("  %016llx %s\n", (unsigned long long)fids[i], fnames[i] ? fnames[i] : "?");
++        }
++    }
+     uint64_t count = 0;
+     ffxQueryDescGetVersions v{};
+     v.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+@@ -163,9 +199,9 @@ int main(int argc, char** argv) {
      uint64_t fsr4 = 0;
      for (uint64_t i = 0; i < count; ++i) {
          std::printf("  %016llx %s\n", (unsigned long long)ids[i], names[i] ? names[i] : "?");
@@ -143,6 +2012,667 @@ index 8266d04..b574f89 100644
      ffxCreateContextDescUpscaleVersion version{};
      version.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
      version.version = FFX_UPSCALER_VERSION;
+diff --git a/tools/fgsmoke.cpp b/tools/fgsmoke.cpp
+new file mode 100644
+index 0000000..0fbad8b
+--- /dev/null
++++ b/tools/fgsmoke.cpp
+@@ -0,0 +1,655 @@
++// Frame generation smoke test: AMD's frame generation swapchain and context through the bridge, on a headless Vulkan
++// surface (VK_EXT_headless_surface). Renders N real frames and checks that the swapchain presented generated ones too.
++//
++//   fgsmoke <SDK DLL directory> [--frames N] [--fsr3] [--validate] [--context-only]
++//
++// --context-only creates only the frame generation context (all its pipelines), no surface or swapchain: for drivers
++// without VK_EXT_headless_surface.
++//
++// --fsr3 asks for FSR 3 frame generation instead of the SDK's first choice (FSR Frame Generation 4 on RDNA 4).
++#include "ffx_vk_linux.h"
++#include "ffx_framegeneration.h"
++#include "vk/ffx_api_framegeneration_vk.h"
++#include "fsr4_vulkan_features.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include <cstdlib>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace {
++std::atomic<unsigned> validationErrors{0};
++VKAPI_ATTR VkBool32 VKAPI_CALL validation(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
++        VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT* data, void*) {
++    if (severity & VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) ++validationErrors;
++    std::fprintf(stderr, "[Vulkan] %s\n", data->pMessage);
++    return VK_FALSE;
++}
++
++std::atomic<unsigned> generationCallbacks{0};
++ffxContext frameGenerationContext = nullptr;
++// The program's frame generation callback, called by the DLL (through the bridge) for each generated frame.
++ffxReturnCode_t generate(ffxDispatchDescFrameGeneration* params, void* context) {
++    ++generationCallbacks;
++    return ffxDispatch(static_cast<ffxContext*>(context), &params->header);
++}
++
++// Vulkan queues need external synchronisation, and AMD's swapchain submits from its own threads: every submission to a
++// queue goes through that queue's lock - the program's own, and the DLL's through VkQueueInfoFFXAPI::submitFunc.
++enum QueueRole { kGame, kAsync, kPresent, kAcquire, kRoles };
++VkQueue roleQueue[kRoles];
++std::mutex* roleMutex[kRoles];
++std::mutex queueMutexes[kRoles];
++VkResult lockedSubmit(QueueRole role, uint32_t count, const VkSubmitInfo* submits, VkFence fence) {
++    static const char* names[kRoles] = {"game", "async", "present", "acquire"};
++    std::lock_guard<std::mutex> lock(*roleMutex[role]);
++    ffxvkTraceSubmit(names[role], roleQueue[role], count, submits);
++    return vkQueueSubmit(roleQueue[role], count, submits, fence);
++}
++std::atomic<int> progress{0};   // frames completed (the watchdog's view)
++template <QueueRole Role>
++VkResult submitFor(uint32_t count, const VkSubmitInfo* submits, VkFence fence) { return lockedSubmit(Role, count, submits, fence); }
++
++struct Image {
++    VkImage image = VK_NULL_HANDLE;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++};
++
++bool makeImage(VkDevice device, VkPhysicalDevice gpu, VkFormat format, VkExtent2D extent, VkImageUsageFlags usage, Image& out) {
++    out.info.imageType = VK_IMAGE_TYPE_2D;
++    out.info.format = format;
++    out.info.extent = {extent.width, extent.height, 1};
++    out.info.mipLevels = 1;
++    out.info.arrayLayers = 1;
++    out.info.samples = VK_SAMPLE_COUNT_1_BIT;
++    out.info.tiling = VK_IMAGE_TILING_OPTIMAL;
++    out.info.usage = usage;
++    out.info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    if (vkCreateImage(device, &out.info, nullptr, &out.image) != VK_SUCCESS) return false;
++    VkMemoryRequirements req;
++    vkGetImageMemoryRequirements(device, out.image, &req);
++    VkPhysicalDeviceMemoryProperties mem;
++    vkGetPhysicalDeviceMemoryProperties(gpu, &mem);
++    uint32_t type = 0;
++    while (type < mem.memoryTypeCount && !((req.memoryTypeBits & (1u << type)) &&
++           (mem.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) ++type;
++    if (type == mem.memoryTypeCount) return false;
++    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    alloc.allocationSize = req.size;
++    alloc.memoryTypeIndex = type;
++    return vkAllocateMemory(device, &alloc, nullptr, &out.memory) == VK_SUCCESS &&
++           vkBindImageMemory(device, out.image, out.memory, 0) == VK_SUCCESS;
++}
++
++void barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspect, VkImageLayout from, VkImageLayout to) {
++    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++    b.oldLayout = from;
++    b.newLayout = to;
++    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    b.image = image;
++    b.subresourceRange = {aspect, 0, 1, 0, 1};
++    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
++}
++} // namespace
++
++int main(int argc, char** argv) {
++    std::setvbuf(stdout, nullptr, _IONBF, 0);
++    const char* directory = nullptr;
++    int frames = 120;
++    bool fsr3 = false, validate = false, contextOnly = false;
++    for (int i = 1; i < argc; ++i) {
++        const std::string arg = argv[i];
++        if (arg == "--frames" && i + 1 < argc) frames = std::max(8, std::atoi(argv[++i]));
++        else if (arg == "--fsr3") fsr3 = true;
++        else if (arg == "--validate") validate = true;
++        else if (arg == "--context-only") contextOnly = true;
++        else if (!directory && arg[0] != '-') directory = argv[i];
++        else { std::fprintf(stderr, "unknown or incomplete argument: %s\n", argv[i]); return 2; }
++    }
++    if (!directory) { std::fprintf(stderr, "fgsmoke <SDK DLL directory> [--frames N] [--fsr3] [--validate]\n"); return 2; }
++
++    // ---- instance with a headless surface
++    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++    app.pApplicationName = "fgsmoke";
++    app.apiVersion = VK_API_VERSION_1_3;
++    std::vector<const char*> instanceExtensions;
++    if (!contextOnly) instanceExtensions = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
++    const char* layer = "VK_LAYER_KHRONOS_validation";
++    VkDebugUtilsMessengerCreateInfoEXT debug{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
++    debug.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
++    debug.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
++    debug.pfnUserCallback = validation;
++    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++    ici.pApplicationInfo = &app;
++    if (validate) {
++        instanceExtensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
++        ici.enabledLayerCount = 1; ici.ppEnabledLayerNames = &layer;
++        ici.pNext = &debug;
++    }
++    ici.enabledExtensionCount = uint32_t(instanceExtensions.size());
++    ici.ppEnabledExtensionNames = instanceExtensions.data();
++    VkInstance instance;
++    if (VkResult r = vkCreateInstance(&ici, nullptr, &instance); r != VK_SUCCESS) { std::fprintf(stderr, "no instance (%d)\n", r); return 1; }
++
++    uint32_t n = 0;
++    vkEnumeratePhysicalDevices(instance, &n, nullptr);
++    std::vector<VkPhysicalDevice> gpus(n);
++    vkEnumeratePhysicalDevices(instance, &n, gpus.data());
++    VkPhysicalDevice gpu = VK_NULL_HANDLE;
++    for (auto candidate : gpus) {
++        VkPhysicalDeviceProperties p{}; vkGetPhysicalDeviceProperties(candidate, &p);
++        if (p.vendorID == 0x1002 && p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { gpu = candidate; break; }
++    }
++    if (!gpu) { std::fprintf(stderr, "no AMD discrete GPU\n"); return 1; }
++    VkPhysicalDeviceProperties props; vkGetPhysicalDeviceProperties(gpu, &props);
++    std::printf("GPU: %s\n", props.deviceName);
++
++    VkSurfaceKHR surface = VK_NULL_HANDLE;
++    if (!contextOnly) {
++        auto createHeadless = reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(vkGetInstanceProcAddr(instance, "vkCreateHeadlessSurfaceEXT"));
++        VkHeadlessSurfaceCreateInfoEXT hci{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
++        if (!createHeadless || createHeadless(instance, &hci, nullptr, &surface) != VK_SUCCESS) { std::fprintf(stderr, "no headless surface\n"); return 1; }
++    }
++
++    // ---- queues: the graphics family (game + present when it has two queues), a compute-only family for async compute
++    uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(gpu, &nq, nullptr);
++    std::vector<VkQueueFamilyProperties> families(nq);
++    vkGetPhysicalDeviceQueueFamilyProperties(gpu, &nq, families.data());
++    uint32_t graphics = 0, compute = UINT32_MAX;
++    while (graphics < nq && !(families[graphics].queueFlags & VK_QUEUE_GRAPHICS_BIT)) ++graphics;
++    for (uint32_t f = 0; f < nq; ++f)
++        if ((families[f].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(families[f].queueFlags & VK_QUEUE_GRAPHICS_BIT)) { compute = f; break; }
++    VkBool32 presentable = VK_FALSE, computePresentable = VK_FALSE;
++    if (contextOnly) presentable = VK_TRUE;
++    else vkGetPhysicalDeviceSurfaceSupportKHR(gpu, graphics, surface, &presentable);
++    if (graphics == nq || !presentable) { std::fprintf(stderr, "no presentable graphics queue\n"); return 1; }
++    if (compute != UINT32_MAX && !contextOnly) vkGetPhysicalDeviceSurfaceSupportKHR(gpu, compute, surface, &computePresentable);
++    const uint32_t graphicsQueues = std::min(2u, families[graphics].queueCount);
++    // AMD's swapchain presents and composes on a queue of its own. With a single graphics queue (RADV), that is a
++    // compute queue that can present: compute queue 0 async compute, 1 present, 2 image acquire.
++    const uint32_t computeQueues = compute != UINT32_MAX ? std::min(3u, families[compute].queueCount) : 0;
++    // FGSMOKE_PRESENT=game: present (and acquire) on the game queue instead of a compute queue
++    const bool presentOnGame = std::getenv("FGSMOKE_PRESENT") && std::strcmp(std::getenv("FGSMOKE_PRESENT"), "game") == 0;
++    const bool presentOnCompute = !presentOnGame && graphicsQueues < 2 && computePresentable && computeQueues >= 2;
++    const float priorities[3] = {1.f, 1.f, 1.f};
++    std::vector<VkDeviceQueueCreateInfo> queueInfos;
++    VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++    q.queueFamilyIndex = graphics; q.queueCount = graphicsQueues; q.pQueuePriorities = priorities;
++    queueInfos.push_back(q);
++    if (compute != UINT32_MAX) { q.queueFamilyIndex = compute; q.queueCount = computeQueues; queueInfos.push_back(q); }
++
++    // ---- device: the features AMD's providers use (as ffxquery) plus the swapchain
++    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
++    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
++    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
++    VkPhysicalDeviceFeatures2 feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
++    uint32_t extensionCount = 0;
++    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensionCount, nullptr);
++    std::vector<VkExtensionProperties> available(extensionCount);
++    vkEnumerateDeviceExtensionProperties(gpu, nullptr, &extensionCount, available.data());
++    auto supports = [&](const char* name) {
++        return std::any_of(available.begin(), available.end(), [&](const auto& e) { return std::strcmp(e.extensionName, name) == 0; });
++    };
++    std::vector<const char*> extensions;
++    if (!contextOnly) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
++    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
++    if (supports(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME)) {
++        extensions.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
++        derivatives.pNext = f13.pNext; f13.pNext = &derivatives;
++    }
++    // FSR Frame Generation 4's optical flow uses 64-bit image atomics (SPV_EXT_shader_image_int64), as Nanite does
++    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT imageAtomic64{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
++    if (supports(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME)) {
++        extensions.push_back(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
++        imageAtomic64.pNext = f13.pNext; f13.pNext = &imageAtomic64;
++    }
++    Fsr4VulkanFeatures fp8;
++    fp8.append(f13, extensions, supports);
++    vkGetPhysicalDeviceFeatures2(gpu, &feats);
++    std::printf("64-bit image atomics: %u, int64: %u\n", imageAtomic64.shaderImageInt64Atomics, feats.features.shaderInt64);
++    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &feats};
++    dci.queueCreateInfoCount = uint32_t(queueInfos.size()); dci.pQueueCreateInfos = queueInfos.data();
++    dci.enabledExtensionCount = uint32_t(extensions.size()); dci.ppEnabledExtensionNames = extensions.data();
++    VkDevice device;
++    if (VkResult r = vkCreateDevice(gpu, &dci, nullptr, &device); r != VK_SUCCESS) { std::fprintf(stderr, "no device (%d)\n", r); return 1; }
++    VkQueue gameQueue, presentQueue, acquireQueue, computeQueue = VK_NULL_HANDLE;
++    uint32_t presentFamily = graphics;
++    vkGetDeviceQueue(device, graphics, 0, &gameQueue);
++    if (compute != UINT32_MAX) vkGetDeviceQueue(device, compute, 0, &computeQueue);
++    if (presentOnCompute) {
++        presentFamily = compute;
++        vkGetDeviceQueue(device, compute, 1, &presentQueue);
++        vkGetDeviceQueue(device, compute, computeQueues - 1, &acquireQueue);
++    } else {
++        vkGetDeviceQueue(device, graphics, graphicsQueues - 1, &presentQueue);
++        acquireQueue = presentQueue;
++    }
++    std::printf("queues: game %u/0, async compute %s, present %u (%s), image acquire %s\n", graphics,
++                compute != UINT32_MAX ? (std::to_string(compute) + "/0").c_str() : "none", presentFamily,
++                presentOnCompute ? "compute queue 1" : "graphics", presentOnCompute ? "compute queue 2" : "= present");
++
++    if (ffxvkLoad(directory) != 0) { std::fprintf(stderr, "ffxvkLoad: %s\n", ffxvkError()); return 1; }
++    // AMD's own diagnostics for both effects
++    for (uint64_t effect : {uint64_t(FFX_API_EFFECT_ID_FRAMEGENERATION), uint64_t(FFX_API_EFFECT_ID_FRAMEGENERATIONSWAPCHAIN_VK)}) {
++        ffxConfigureDescGlobalDebug debugDesc{};
++        debugDesc.header.type = FFX_API_CONFIGURE_DESC_TYPE_GLOBALDEBUG;
++        debugDesc.effectId = effect;
++        debugDesc.fpMessage = [](uint32_t type, const wchar_t* text) { std::fprintf(stderr, "[ffx %u] %ls\n", type, text); };
++        debugDesc.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_VERBOSE;
++        ffxConfigure(nullptr, &debugDesc.header);
++    }
++
++    if (contextOnly) {
++        VkDeviceContext dc{device, gpu, vkGetDeviceProcAddr};
++        for (const bool wantFsr3 : {false, true}) {
++            uint64_t count = 0;
++            ffxQueryDescGetVersions v{};
++            v.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
++            v.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
++            v.device = &dc; v.outputCount = &count;
++            ffxQuery(nullptr, &v.header);
++            std::vector<uint64_t> vids(count);
++            std::vector<const char*> vnames(count);
++            v.versionIds = vids.data(); v.versionNames = vnames.data();
++            ffxQuery(nullptr, &v.header);
++            uint64_t id = count ? vids[0] : 0;
++            for (uint64_t i = 0; i < count; ++i) if (wantFsr3 && vnames[i] && vnames[i][0] == '3') id = vids[i];
++            ffxCreateContextDescFrameGenerationVersion fv{};
++            fv.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
++            fv.version = FFX_FRAMEGENERATION_VERSION;
++            ffxOverrideVersion ov{};
++            ov.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
++            ov.header.pNext = &fv.header;
++            ov.versionId = id;
++            ffxCreateBackendVKDesc be{};
++            be.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
++            be.header.pNext = &ov.header;
++            be.deviceContext = dc;
++            ffxCreateContextDescFrameGeneration d{};
++            d.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
++            d.header.pNext = &be.header;
++            d.flags = FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
++            d.displaySize = {1280, 720};
++            d.maxRenderSize = {1280, 720};
++            d.backBufferFormat = ffxApiGetSurfaceFormatVK(VK_FORMAT_B8G8R8A8_UNORM);
++            ffxContext c = nullptr;
++            const ffxReturnCode_t r = ffxCreateContext(&c, &d.header, nullptr);
++            ffxQueryGetProviderVersion pv{};
++            pv.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
++            if (r == FFX_API_RETURN_OK) ffxQuery(&c, &pv.header);
++            std::printf("frame generation context %s: %s\n", pv.versionName ? pv.versionName : "?", r == FFX_API_RETURN_OK ? "created" : "FAILED");
++            if (r != FFX_API_RETURN_OK) return 1;
++            ffxDestroyContext(&c, nullptr);
++        }
++        vkDestroyDevice(device, nullptr);
++        vkDestroyInstance(instance, nullptr);
++        std::printf("PASS (context only)\n");
++        return 0;
++    }
++
++    // ---- the program's swapchain, then AMD's frame generation swapchain in its place
++    const VkExtent2D extent{1280, 720};
++    VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
++    sci.surface = surface;
++    sci.minImageCount = std::getenv("FGSMOKE_IMAGES") ? uint32_t(std::atoi(std::getenv("FGSMOKE_IMAGES"))) : 3u;   // swapchain depth
++    sci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
++    sci.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++    sci.imageExtent = extent;
++    sci.imageArrayLayers = 1;
++    sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    sci.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
++    sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++    sci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
++    sci.clipped = VK_TRUE;
++    VkSwapchainKHR swapchain;
++    if (VkResult r = vkCreateSwapchainKHR(device, &sci, nullptr, &swapchain); r != VK_SUCCESS) { std::fprintf(stderr, "no swapchain (%d)\n", r); return 1; }
++
++    ffxCreateContextDescFrameGenerationSwapChainVersionVK scVersionDesc{};
++    scVersionDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_VK;
++    scVersionDesc.version = FFX_FRAMEGENERATION_SWAPCHAIN_VK_VERSION;
++    // FGSMOKE_COMPOSE=game|present: where UI composition runs (ffxCreateContextDescFrameGenerationSwapChainModeVK)
++    ffxCreateContextDescFrameGenerationSwapChainModeVK scModeDesc{};
++    scModeDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_MODE_VK;
++    const char* compose = std::getenv("FGSMOKE_COMPOSE");
++    if (compose) {
++        scModeDesc.composeOnPresentQueue = std::strcmp(compose, "present") == 0;
++        scModeDesc.header.pNext = scVersionDesc.header.pNext;
++        scVersionDesc.header.pNext = &scModeDesc.header;
++        std::printf("UI composition on the %s queue\n", scModeDesc.composeOnPresentQueue ? "present" : "game");
++    }
++    ffxCreateContextDescFrameGenerationSwapChainVK scDesc{};
++    scDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FGSWAPCHAIN_VK;
++    scDesc.header.pNext = &scVersionDesc.header;
++    scDesc.physicalDevice = gpu;
++    scDesc.device = device;
++    scDesc.swapchain = &swapchain;
++    scDesc.createInfo = sci;
++    // one lock per distinct VkQueue (roles sharing a queue share its lock)
++    roleQueue[kGame] = gameQueue;
++    roleQueue[kAsync] = computeQueue ? computeQueue : gameQueue;
++    roleQueue[kPresent] = presentQueue;
++    roleQueue[kAcquire] = acquireQueue;
++    for (int r = 0; r < kRoles; ++r) {
++        roleMutex[r] = &queueMutexes[r];
++        for (int earlier = 0; earlier < r; ++earlier)
++            if (roleQueue[earlier] == roleQueue[r]) { roleMutex[r] = roleMutex[earlier]; break; }
++    }
++    scDesc.gameQueue = {gameQueue, graphics, &submitFor<kGame>};
++    scDesc.asyncComputeQueue = {roleQueue[kAsync], computeQueue ? compute : graphics, &submitFor<kAsync>};
++    scDesc.presentQueue = {presentQueue, presentFamily, &submitFor<kPresent>};
++    scDesc.imageAcquireQueue = {acquireQueue, presentFamily, &submitFor<kAcquire>};
++    ffxContext swapchainContext = nullptr;
++    if (ffxReturnCode_t r = ffxCreateContext(&swapchainContext, &scDesc.header, nullptr); r != FFX_API_RETURN_OK) {
++        std::fprintf(stderr, "frame generation swapchain: %u\n", r); return 1;
++    }
++    ffxQueryGetProviderVersion scVersion{};
++    scVersion.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
++    ffxQuery(&swapchainContext, &scVersion.header);
++    std::printf("frame generation swapchain: %s\n", scVersion.versionName ? scVersion.versionName : "?");
++
++    ffxQueryDescSwapchainReplacementFunctionsVK fns{};
++    fns.header.type = FFX_API_QUERY_DESC_TYPE_FGSWAPCHAIN_FUNCTIONS_VK;
++    if (ffxQuery(&swapchainContext, &fns.header) != FFX_API_RETURN_OK || !fns.pOutAcquireNextImageKHR || !fns.pOutQueuePresentKHR ||
++        !fns.pOutGetSwapchainImagesKHR || !fns.pOutGetLastPresentCountFFXAPI) {
++        std::fprintf(stderr, "no replacement swapchain functions\n"); return 1;
++    }
++    uint32_t imageCount = 0;
++    fns.pOutGetSwapchainImagesKHR(device, swapchain, &imageCount, nullptr);
++    std::vector<VkImage> images(imageCount);
++    fns.pOutGetSwapchainImagesKHR(device, swapchain, &imageCount, images.data());
++    std::printf("swapchain images: %u\n", imageCount);
++
++    // ---- the frame generation context (the SDK's first version unless --fsr3)
++    VkDeviceContext dc{device, gpu, vkGetDeviceProcAddr};
++    uint64_t versionCount = 0;
++    ffxQueryDescGetVersions versions{};
++    versions.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
++    versions.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
++    versions.device = &dc;
++    versions.outputCount = &versionCount;
++    ffxQuery(nullptr, &versions.header);
++    std::vector<uint64_t> ids(versionCount);
++    std::vector<const char*> names(versionCount);
++    versions.versionIds = ids.data(); versions.versionNames = names.data();
++    ffxQuery(nullptr, &versions.header);
++    uint64_t wanted = 0;
++    for (uint64_t i = 0; i < versionCount; ++i)
++        if (fsr3 && names[i] && names[i][0] == '3') wanted = ids[i];
++    if (fsr3 && !wanted) { std::fprintf(stderr, "no FSR 3 frame generation offered\n"); return 1; }
++
++    ffxCreateContextDescFrameGenerationVersion fgVersion{};
++    fgVersion.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
++    fgVersion.version = FFX_FRAMEGENERATION_VERSION;
++    ffxOverrideVersion override{};
++    override.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
++    override.header.pNext = &fgVersion.header;
++    override.versionId = wanted;
++    ffxCreateBackendVKDesc backend{};
++    backend.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
++    backend.header.pNext = wanted ? &override.header : &fgVersion.header;
++    backend.deviceContext = dc;
++    ffxCreateContextDescFrameGeneration fgDesc{};
++    fgDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
++    fgDesc.header.pNext = &backend.header;
++    fgDesc.flags = FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
++    fgDesc.displaySize = {extent.width, extent.height};
++    fgDesc.maxRenderSize = {extent.width, extent.height};
++    fgDesc.backBufferFormat = ffxApiGetSurfaceFormatVK(sci.imageFormat);
++    if (ffxReturnCode_t r = ffxCreateContext(&frameGenerationContext, &fgDesc.header, nullptr); r != FFX_API_RETURN_OK) {
++        std::fprintf(stderr, "frame generation context: %u\n", r); return 1;
++    }
++    ffxQueryGetProviderVersion fgProvider{};
++    fgProvider.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
++    ffxQuery(&frameGenerationContext, &fgProvider.header);
++    std::printf("frame generation: %s\n", fgProvider.versionName ? fgProvider.versionName : "?");
++
++    // ---- inputs: depth (inverted, all far) and zero motion vectors at display size
++    Image depth, motion;
++    if (!makeImage(device, gpu, VK_FORMAT_D32_SFLOAT, extent, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, depth) ||
++        !makeImage(device, gpu, VK_FORMAT_R16G16_SFLOAT, extent, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, motion)) {
++        std::fprintf(stderr, "no input images\n"); return 1;
++    }
++    const FfxApiResource depthResource = ffxApiGetResourceVK(reinterpret_cast<void*>(depth.image),
++        ffxApiGetImageResourceDescriptionVK(depth.image, depth.info, 0), FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
++    const FfxApiResource motionResource = ffxApiGetResourceVK(reinterpret_cast<void*>(motion.image),
++        ffxApiGetImageResourceDescriptionVK(motion.image, motion.info, 0), FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
++
++    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++    pci.queueFamilyIndex = graphics;
++    VkCommandPool pool;
++    vkCreateCommandPool(device, &pci, nullptr, &pool);
++    constexpr int kInFlight = 2;
++    VkCommandBuffer cmds[kInFlight];
++    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++    cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = kInFlight;
++    vkAllocateCommandBuffers(device, &cai, cmds);
++    VkSemaphore acquired[kInFlight], rendered[kInFlight];
++    VkFence done[kInFlight];
++    for (int i = 0; i < kInFlight; ++i) {
++        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
++        vkCreateSemaphore(device, &si, nullptr, &acquired[i]);
++        vkCreateSemaphore(device, &si, nullptr, &rendered[i]);
++        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++        fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
++        vkCreateFence(device, &fi, nullptr, &done[i]);
++    }
++
++    // inputs cleared once, then left in shader-read layout
++    {
++        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++        vkResetFences(device, 1, &done[0]);
++        vkBeginCommandBuffer(cmds[0], &bi);
++        barrier(cmds[0], depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++        barrier(cmds[0], motion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++        VkClearDepthStencilValue far{0.f, 0};
++        VkImageSubresourceRange depthRange{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}, colorRange{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++        vkCmdClearDepthStencilImage(cmds[0], depth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far, 1, &depthRange);
++        VkClearColorValue zero{};
++        vkCmdClearColorImage(cmds[0], motion.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &colorRange);
++        barrier(cmds[0], depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++        barrier(cmds[0], motion.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++        vkEndCommandBuffer(cmds[0]);
++        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++        submit.commandBufferCount = 1; submit.pCommandBuffers = &cmds[0];
++        lockedSubmit(kGame, 1, &submit, done[0]);
++    }
++
++    // FFXVK_TRACE_RING: a watchdog dumps the trace (and the timeline semaphores' values) if no frame completes for 5 s
++    std::atomic<bool> finished{false};
++    std::thread watchdog;
++    if (ffxvkTraceEnabled()) {
++        auto counterValue = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(vkGetDeviceProcAddr(device, "vkGetSemaphoreCounterValue"));
++        watchdog = std::thread([&, counterValue] {
++            int last = -1;
++            auto since = std::chrono::steady_clock::now();
++            while (!finished) {
++                std::this_thread::sleep_for(std::chrono::milliseconds(200));
++                const int now = progress.load();
++                if (now != last) { last = now; since = std::chrono::steady_clock::now(); continue; }
++                if (std::chrono::steady_clock::now() - since > std::chrono::seconds(5)) {
++                    std::fprintf(stderr, "WATCHDOG: no frame completed for 5 s (completed %d)\n", now);
++                    ffxvkTraceDump(device, counterValue, 0);
++                    std::fflush(stderr);
++                    std::_Exit(3);
++                }
++            }
++        });
++    }
++    // Health line every 2 s from the bridge's always-on counters. Frame generation healthy = ~2.00 real presents per
++    // game frame; ~1 means interpolated frames are being dropped (the named-event bug looked exactly like that).
++    std::atomic<bool> healthDone{false};
++    std::thread health([&] {
++        FfxvkStats last{};
++        int lastFrames = 0;
++        auto next = std::chrono::steady_clock::now();
++        while (!healthDone) {
++            next += std::chrono::seconds(2);
++            while (!healthDone && std::chrono::steady_clock::now() < next) std::this_thread::sleep_for(std::chrono::milliseconds(50));
++            if (healthDone) break;
++            FfxvkStats now{};
++            ffxvkGetStats(&now);
++            ffxvkResetWaitMax();
++            const int framesNow = progress.load();
++            const int dFrames = framesNow - lastFrames;
++            const double ratio = dFrames > 0 ? double(now.realPresents - last.realPresents) / dFrames : 0.0;
++            std::fprintf(stderr, "health: frames +%d, real presents +%llu (%.2f per frame%s), present errors %llu, "
++                "longest cpu wait %.1f ms, wait timeouts %llu, refusals %llu\n", dFrames,
++                (unsigned long long)(now.realPresents - last.realPresents), ratio,
++                dFrames == 0 ? " - STALLED: no frame completed" : (ratio < 1.8 || ratio > 2.2) ? " - UNHEALTHY" : "",
++                (unsigned long long)now.realPresentErrors, now.cpuWaitMaxNs / 1e6,
++                (unsigned long long)now.cpuWaitTimeouts, (unsigned long long)now.refusals);
++            last = now;
++            lastFrames = framesNow;
++        }
++    });
++
++    // ---- frames: configure, prepare (recorded in the frame's command buffer), present - AMD's required order
++    const auto start = std::chrono::steady_clock::now();
++    unsigned failures = 0;
++    for (int frame = 0; frame < frames && !failures; ++frame) {
++        const int slot = frame % kInFlight;
++        // FGSMOKE_FRAME_MS: pace real frames like a game (default: as fast as possible)
++        static const int frameMs = std::getenv("FGSMOKE_FRAME_MS") ? std::atoi(std::getenv("FGSMOKE_FRAME_MS")) : 0;
++        if (frameMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(frameMs));
++        const bool trace = std::getenv("FGSMOKE_TRACE") != nullptr;
++        auto step = [&](const char* what) {
++            if (trace) std::fprintf(stderr, "frame %d: %s\n", frame, what);
++            if (ffxvkTraceEnabled()) { char note[64]; std::snprintf(note, sizeof note, "main frame %d: %s", frame, what); ffxvkTraceNote(note); }
++        };
++        step("wait fence");
++        vkWaitForFences(device, 1, &done[slot], VK_TRUE, UINT64_MAX);
++        vkResetFences(device, 1, &done[slot]);
++        step("acquire");
++        uint32_t index = 0;
++        if (VkResult r = fns.pOutAcquireNextImageKHR(device, swapchain, UINT64_MAX, acquired[slot], VK_NULL_HANDLE, &index);
++            r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { std::fprintf(stderr, "acquire: %d\n", r); ++failures; break; }
++
++        step("configure");
++        ffxConfigureDescFrameGeneration config{};
++        config.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
++        config.swapChain = reinterpret_cast<void*>(swapchain);
++        config.frameGenerationCallback = &generate;
++        config.frameGenerationCallbackUserContext = &frameGenerationContext;
++        config.frameGenerationEnabled = true;
++        config.allowAsyncWorkloads = computeQueue != VK_NULL_HANDLE && !std::getenv("FGSMOKE_NO_ASYNC");
++        config.generationRect = {0, 0, int32_t(extent.width), int32_t(extent.height)};
++        config.frameID = uint64_t(frame) + 1;
++        if (ffxReturnCode_t r = ffxConfigure(&frameGenerationContext, &config.header); r != FFX_API_RETURN_OK) {
++            std::fprintf(stderr, "configure (frame %d): %u\n", frame, r); ++failures; break;
++        }
++
++        step("record + prepare");
++        VkCommandBuffer cmd = cmds[slot];
++        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++        vkBeginCommandBuffer(cmd, &bi);
++        // a frame that changes: a colour sweep
++        barrier(cmd, images[index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++        const float t = float(frame) / float(frames);
++        VkClearColorValue colour{{t, 1.f - t, 0.5f, 1.f}};
++        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++        vkCmdClearColorImage(cmd, images[index], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &colour, 1, &range);
++        barrier(cmd, images[index], VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
++
++        ffxDispatchDescFrameGenerationPrepareV2 prepare{};
++        prepare.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
++        prepare.frameID = config.frameID;
++        prepare.commandList = cmd;
++        prepare.renderSize = {extent.width, extent.height};
++        prepare.motionVectorScale = {1.f, 1.f};
++        prepare.frameTimeDelta = 16.6f;
++        prepare.reset = frame == 0;
++        prepare.cameraNear = 10.f;
++        prepare.cameraFar = 100000.f;
++        prepare.cameraFovAngleVertical = 1.0f;
++        prepare.viewSpaceToMetersFactor = 0.01f;
++        prepare.depth = depthResource;
++        prepare.motionVectors = motionResource;
++        prepare.cameraUp[2] = 1.f; prepare.cameraRight[1] = 1.f; prepare.cameraForward[0] = 1.f;
++        if (ffxReturnCode_t r = ffxDispatch(&frameGenerationContext, &prepare.header); r != FFX_API_RETURN_OK) {
++            std::fprintf(stderr, "prepare (frame %d): %u\n", frame, r); ++failures; vkEndCommandBuffer(cmd); break;
++        }
++        vkEndCommandBuffer(cmd);
++
++        step("submit");
++        const VkPipelineStageFlags wait = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++        submit.waitSemaphoreCount = 1; submit.pWaitSemaphores = &acquired[slot]; submit.pWaitDstStageMask = &wait;
++        submit.commandBufferCount = 1; submit.pCommandBuffers = &cmd;
++        submit.signalSemaphoreCount = 1; submit.pSignalSemaphores = &rendered[slot];
++        lockedSubmit(kGame, 1, &submit, done[slot]);
++
++        step("present");
++        VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
++        present.waitSemaphoreCount = 1; present.pWaitSemaphores = &rendered[slot];
++        present.swapchainCount = 1; present.pSwapchains = &swapchain; present.pImageIndices = &index;
++        if (VkResult r = fns.pOutQueuePresentKHR(gameQueue, &present); r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
++            std::fprintf(stderr, "present (frame %d): %d\n", frame, r); ++failures; break;
++        }
++        ++progress;
++    }
++    // Shutdown order: frame generation off first (the swapchain would otherwise keep waiting for a next real frame to
++    // pace its generated one against), then wait for the presents still queued, then destroy.
++    {
++        ffxConfigureDescFrameGeneration off{};
++        off.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
++        off.swapChain = reinterpret_cast<void*>(swapchain);
++        off.frameGenerationEnabled = false;
++        off.frameID = uint64_t(frames) + 1;
++        ffxConfigure(&frameGenerationContext, &off.header);
++    }
++    if (ffxvkTraceEnabled()) ffxvkTraceNote("main: shutdown (frame generation off, waiting for presents)");
++    ffxDispatchDescFrameGenerationSwapChainWaitForPresentsVK waitPresents{};
++    waitPresents.header.type = FFX_API_DISPATCH_DESC_TYPE_FGSWAPCHAIN_WAIT_FOR_PRESENTS_VK;
++    ffxDispatch(&swapchainContext, &waitPresents.header);
++    vkDeviceWaitIdle(device);
++    finished = true;
++    healthDone = true;
++    if (watchdog.joinable()) watchdog.join();
++    health.join();
++    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
++    const uint64_t presents = fns.pOutGetLastPresentCountFFXAPI(swapchain);
++    std::printf("real frames %d, presents %llu, generation callbacks %u, %.2f s, validation errors %u\n", frames,
++                (unsigned long long)presents, generationCallbacks.load(), seconds, validationErrors.load());
++    FfxvkStats stats{};
++    ffxvkGetStats(&stats);
++    const double perFrame = frames > 0 ? double(presents) / frames : 0.0;
++    std::printf("bridge: real presents %llu (%.3f per frame), present errors %llu, cpu waits %llu (timeouts %llu), refusals %llu\n",
++                (unsigned long long)stats.realPresents, perFrame, (unsigned long long)stats.realPresentErrors,
++                (unsigned long long)stats.cpuWaits, (unsigned long long)stats.cpuWaitTimeouts, (unsigned long long)stats.refusals);
++
++    // ---- teardown: frame generation context, then the swapchain context, then its swapchain
++    ffxDestroyContext(&frameGenerationContext, nullptr);
++    ffxDestroyContext(&swapchainContext, nullptr);
++    if (fns.pOutDestroySwapchainFFXAPI) fns.pOutDestroySwapchainFFXAPI(device, swapchain, nullptr, nullptr);
++    for (int i = 0; i < kInFlight; ++i) {
++        vkDestroySemaphore(device, acquired[i], nullptr);
++        vkDestroySemaphore(device, rendered[i], nullptr);
++        vkDestroyFence(device, done[i], nullptr);
++    }
++    vkDestroyCommandPool(device, pool, nullptr);
++    for (Image* image : {&depth, &motion}) { vkDestroyImage(device, image->image, nullptr); vkFreeMemory(device, image->memory, nullptr); }
++    vkDestroyDevice(device, nullptr);
++    reinterpret_cast<PFN_vkDestroySurfaceKHR>(vkGetInstanceProcAddr(instance, "vkDestroySurfaceKHR"))(instance, surface, nullptr);
++    vkDestroyInstance(instance, nullptr);
++
++    // Pass: no failures, generation ran, and frame generation really doubled the frames: at least 1.9 presents per
++    // rendered frame (a little slack for start-up), with no failed presents. "More presents than frames" alone passed
++    // runs that silently dropped half the interpolated frames.
++    const bool doubled = presents + 4 >= uint64_t(1.9 * frames);
++    if (!doubled) std::printf("FAIL reason: %.3f presents per frame (frame generation should give ~2)\n", perFrame);
++    if (stats.realPresentErrors) std::printf("FAIL reason: %llu failed presents\n", (unsigned long long)stats.realPresentErrors);
++    const bool passed = !failures && generationCallbacks > 0 && doubled && !stats.realPresentErrors && !validationErrors;
++    std::printf("%s\n", passed ? "PASS" : "FAIL");
++    return passed ? 0 : 1;
++}
 diff --git a/tools/fsr4_vulkan_features.h b/tools/fsr4_vulkan_features.h
 new file mode 100644
 index 0000000..89a6f0c
@@ -178,6 +2708,361 @@ index 0000000..89a6f0c
 +        }
 +    }
 +};
+diff --git a/tools/radv_repro/fetch64_test.cpp b/tools/radv_repro/fetch64_test.cpp
+new file mode 100644
+index 0000000..b506459
+--- /dev/null
++++ b/tools/radv_repro/fetch64_test.cpp
+@@ -0,0 +1,180 @@
++// End-to-end check of 64-bit sampled image fetches (own code, no third-party shaders): an 8x8 VK_FORMAT_R64_UINT
++// image filled with values whose upper and lower 32 bits differ, read in a compute shader with OpImageFetch through a
++// SAMPLED_IMAGE descriptor (fetch_u64_sampled.spvasm), written to a buffer, read back and compared bit for bit.
++//   fetch64_test fetch.spv
++#include <vulkan/vulkan.h>
++
++#include <cinttypes>
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <vector>
++
++namespace {
++constexpr uint32_t kSize = 8;
++uint64_t expected(uint32_t i) { return (uint64_t(0xA5000000u | i) << 32) | (0x0F0F0000u ^ (i * 2654435761u)); }
++
++uint32_t memoryType(VkPhysicalDevice gpu, uint32_t bits, VkMemoryPropertyFlags want) {
++    VkPhysicalDeviceMemoryProperties mem;
++    vkGetPhysicalDeviceMemoryProperties(gpu, &mem);
++    for (uint32_t i = 0; i < mem.memoryTypeCount; ++i)
++        if ((bits & (1u << i)) && (mem.memoryTypes[i].propertyFlags & want) == want) return i;
++    return UINT32_MAX;
++}
++struct Buffer { VkBuffer buffer; VkDeviceMemory memory; void* mapped; };
++Buffer hostBuffer(VkDevice device, VkPhysicalDevice gpu, VkDeviceSize size, VkBufferUsageFlags usage) {
++    Buffer b{};
++    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++    bci.size = size; bci.usage = usage;
++    vkCreateBuffer(device, &bci, nullptr, &b.buffer);
++    VkMemoryRequirements req; vkGetBufferMemoryRequirements(device, b.buffer, &req);
++    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    mai.allocationSize = req.size;
++    mai.memoryTypeIndex = memoryType(gpu, req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++    vkAllocateMemory(device, &mai, nullptr, &b.memory);
++    vkBindBufferMemory(device, b.buffer, b.memory, 0);
++    vkMapMemory(device, b.memory, 0, size, 0, &b.mapped);
++    return b;
++}
++} // namespace
++
++int main(int argc, char** argv) {
++    if (argc < 2) { std::fprintf(stderr, "fetch64_test fetch.spv\n"); return 2; }
++    std::ifstream in(argv[1], std::ios::binary);
++    std::vector<char> code((std::istreambuf_iterator<char>(in)), {});
++
++    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++    app.apiVersion = VK_API_VERSION_1_3;
++    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++    ici.pApplicationInfo = &app;
++    VkInstance instance;
++    if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) return 1;
++    uint32_t n = 0; vkEnumeratePhysicalDevices(instance, &n, nullptr);
++    std::vector<VkPhysicalDevice> gpus(n); vkEnumeratePhysicalDevices(instance, &n, gpus.data());
++    VkPhysicalDevice gpu = VK_NULL_HANDLE;
++    for (auto g : gpus) { VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(g, &p); if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) gpu = g; }
++    if (!gpu) return 1;
++    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
++    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
++    vkGetPhysicalDeviceProperties2(gpu, &props);
++    std::printf("driver: %s %s\n", driver.driverName, driver.driverInfo);
++    VkFormatProperties fp; vkGetPhysicalDeviceFormatProperties(gpu, VK_FORMAT_R64_UINT, &fp);
++    const bool sampled = fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++    std::printf("R64_UINT optimal tiling: sampled %d, linear filter %d\n", sampled,
++                bool(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT));
++    if (!sampled) { std::printf("SKIP: the driver can't sample R64_UINT\n"); return 3; }
++
++    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT atomic64{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
++    VkPhysicalDeviceFeatures2 feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &atomic64};
++    vkGetPhysicalDeviceFeatures2(gpu, &feats);
++    const char* ext = VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME;
++    float priority = 1;
++    VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++    q.queueCount = 1; q.pQueuePriorities = &priority;   // family 0: graphics + compute
++    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &feats};
++    dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &q;
++    dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = &ext;
++    VkDevice device;
++    if (vkCreateDevice(gpu, &dci, nullptr, &device) != VK_SUCCESS) return 1;
++    VkQueue queue; vkGetDeviceQueue(device, 0, 0, &queue);
++
++    // image + its data
++    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_R64_UINT; ii.extent = {kSize, kSize, 1};
++    ii.mipLevels = 1; ii.arrayLayers = 1; ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL;
++    ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    VkImage image; vkCreateImage(device, &ii, nullptr, &image);
++    VkMemoryRequirements ireq; vkGetImageMemoryRequirements(device, image, &ireq);
++    VkMemoryAllocateInfo imai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    imai.allocationSize = ireq.size; imai.memoryTypeIndex = memoryType(gpu, ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++    VkDeviceMemory imem; vkAllocateMemory(device, &imai, nullptr, &imem); vkBindImageMemory(device, image, imem, 0);
++    const VkDeviceSize bytes = kSize * kSize * sizeof(uint64_t);
++    Buffer upload = hostBuffer(device, gpu, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
++    Buffer result = hostBuffer(device, gpu, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
++    for (uint32_t i = 0; i < kSize * kSize; ++i) static_cast<uint64_t*>(upload.mapped)[i] = expected(i);
++    std::memset(result.mapped, 0, bytes);
++    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++    vi.image = image; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R64_UINT;
++    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    VkImageView view; vkCreateImageView(device, &vi, nullptr, &view);
++
++    // pipeline
++    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++    smci.codeSize = code.size(); smci.pCode = reinterpret_cast<const uint32_t*>(code.data());
++    VkShaderModule module; vkCreateShaderModule(device, &smci, nullptr, &module);
++    VkDescriptorSetLayoutBinding bindings[2] = {
++        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
++        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
++    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
++    dslci.bindingCount = 2; dslci.pBindings = bindings;
++    VkDescriptorSetLayout dsl; vkCreateDescriptorSetLayout(device, &dslci, nullptr, &dsl);
++    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++    plci.setLayoutCount = 1; plci.pSetLayouts = &dsl;
++    VkPipelineLayout layout; vkCreatePipelineLayout(device, &plci, nullptr, &layout);
++    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
++    cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
++    cpci.layout = layout;
++    VkPipeline pipeline;
++    if (VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline); r != VK_SUCCESS) {
++        std::printf("FAIL: pipeline %d\n", r); return 1;
++    }
++
++    // descriptors
++    VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
++    VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
++    dpci.maxSets = 1; dpci.poolSizeCount = 2; dpci.pPoolSizes = sizes;
++    VkDescriptorPool pool; vkCreateDescriptorPool(device, &dpci, nullptr, &pool);
++    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++    dsai.descriptorPool = pool; dsai.descriptorSetCount = 1; dsai.pSetLayouts = &dsl;
++    VkDescriptorSet set; vkAllocateDescriptorSets(device, &dsai, &set);
++    VkDescriptorImageInfo dii{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
++    VkDescriptorBufferInfo dbi{result.buffer, 0, bytes};
++    VkWriteDescriptorSet writes[2] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET}};
++    writes[0].dstSet = set; writes[0].dstBinding = 0; writes[0].descriptorCount = 1; writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE; writes[0].pImageInfo = &dii;
++    writes[1].dstSet = set; writes[1].dstBinding = 1; writes[1].descriptorCount = 1; writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; writes[1].pBufferInfo = &dbi;
++    vkUpdateDescriptorSets(device, 2, writes, 0, nullptr);
++
++    // upload, fetch, read back
++    VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++    VkCommandPool cmdPool; vkCreateCommandPool(device, &cpi, nullptr, &cmdPool);
++    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++    cai.commandPool = cmdPool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
++    VkCommandBuffer cmd; vkAllocateCommandBuffers(device, &cai, &cmd);
++    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++    vkBeginCommandBuffer(cmd, &bi);
++    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++    b.image = image; b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED; b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
++    VkBufferImageCopy copy{}; copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}; copy.imageExtent = {kSize, kSize, 1};
++    vkCmdCopyBufferToImage(cmd, upload.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
++    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
++    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
++    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
++    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
++    vkCmdDispatch(cmd, 1, 1, 1);
++    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
++    vkEndCommandBuffer(cmd);
++    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO}; si.commandBufferCount = 1; si.pCommandBuffers = &cmd;
++    vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
++    vkQueueWaitIdle(queue);
++
++    unsigned bad = 0;
++    for (uint32_t i = 0; i < kSize * kSize; ++i) {
++        const uint64_t got = static_cast<const uint64_t*>(result.mapped)[i];
++        if (got != expected(i)) {
++            if (bad < 4) std::printf("  texel %u: expected %016" PRIx64 " got %016" PRIx64 "\n", i, expected(i), got);
++            ++bad;
++        }
++    }
++    std::printf("%s: %u of %u texels wrong\n", bad ? "FAIL" : "PASS", bad, kSize * kSize);
++    vkDeviceWaitIdle(device);
++    vkDestroyDevice(device, nullptr);   // (the remaining objects go with the device and the process)
++    vkDestroyInstance(instance, nullptr);
++    return bad ? 1 : 0;
++}
+diff --git a/tools/radv_repro/fetch_u64_sampled.spvasm b/tools/radv_repro/fetch_u64_sampled.spvasm
+new file mode 100644
+index 0000000..2dc34bb
+--- /dev/null
++++ b/tools/radv_repro/fetch_u64_sampled.spvasm
+@@ -0,0 +1,56 @@
++; Minimal compute shader (written from the SPIR-V spec, no third-party code): OpImageFetch of a 64-bit unsigned
++; texel from a *sampled* image (Sampled = 1, format Unknown), the result written to a storage buffer.
++; Used to check RADV's SPIR-V -> NIR handling of 64-bit sampled image reads (SPV_EXT_shader_image_int64).
++               OpCapability Shader
++               OpCapability Int64
++               OpCapability Int64ImageEXT
++               OpExtension "SPV_EXT_shader_image_int64"
++               OpMemoryModel Logical GLSL450
++               OpEntryPoint GLCompute %main "main" %gid %tex %out
++               OpExecutionMode %main LocalSize 8 8 1
++               OpDecorate %gid BuiltIn GlobalInvocationId
++               OpDecorate %tex DescriptorSet 0
++               OpDecorate %tex Binding 0
++               OpDecorate %out DescriptorSet 0
++               OpDecorate %out Binding 1
++               OpDecorate %rta ArrayStride 8
++               OpMemberDecorate %Out 0 Offset 0
++               OpDecorate %Out Block
++       %void = OpTypeVoid
++         %fn = OpTypeFunction %void
++       %uint = OpTypeInt 32 0
++        %int = OpTypeInt 32 1
++      %ulong = OpTypeInt 64 0
++     %v2uint = OpTypeVector %uint 2
++      %v2int = OpTypeVector %int 2
++     %v3uint = OpTypeVector %uint 3
++    %v4ulong = OpTypeVector %ulong 4
++      %int_0 = OpConstant %int 0
++     %uint_0 = OpConstant %uint 0
++     %uint_8 = OpConstant %uint 8
++   %p_in_v3u = OpTypePointer Input %v3uint
++        %gid = OpVariable %p_in_v3u Input
++        %img = OpTypeImage %ulong 2D 0 0 0 1 Unknown
++      %p_img = OpTypePointer UniformConstant %img
++        %tex = OpVariable %p_img UniformConstant
++        %rta = OpTypeRuntimeArray %ulong
++        %Out = OpTypeStruct %rta
++      %p_out = OpTypePointer StorageBuffer %Out
++        %out = OpVariable %p_out StorageBuffer
++    %p_ulong = OpTypePointer StorageBuffer %ulong
++       %main = OpFunction %void None %fn
++      %entry = OpLabel
++         %id = OpLoad %v3uint %gid
++       %idxy = OpVectorShuffle %v2uint %id %id 0 1
++      %coord = OpBitcast %v2int %idxy
++          %t = OpLoad %img %tex
++          %v = OpImageFetch %v4ulong %t %coord Lod %int_0
++         %v0 = OpCompositeExtract %ulong %v 0
++          %x = OpCompositeExtract %uint %id 0
++          %y = OpCompositeExtract %uint %id 1
++         %yw = OpIMul %uint %y %uint_8
++          %i = OpIAdd %uint %yw %x
++        %dst = OpAccessChain %p_ulong %out %int_0 %i
++               OpStore %dst %v0
++               OpReturn
++               OpFunctionEnd
+diff --git a/tools/radv_repro/pipeline_repro.cpp b/tools/radv_repro/pipeline_repro.cpp
+new file mode 100644
+index 0000000..1c2d48e
+--- /dev/null
++++ b/tools/radv_repro/pipeline_repro.cpp
+@@ -0,0 +1,101 @@
++// Standalone pipeline-creation check (no bridge, no AMD code): builds a compute pipeline from a SPIR-V file whose
++// set 0 has a sampled image at binding 0 and a storage buffer at binding 1, on a device with 64-bit image atomics.
++//   pipeline_repro shader.spv
++#include <vulkan/vulkan.h>
++
++#include <cstdio>
++#include <cstring>
++#include <fstream>
++#include <iterator>
++#include <vector>
++
++namespace {
++VKAPI_ATTR VkBool32 VKAPI_CALL report(VkDebugReportFlagsEXT, VkDebugReportObjectTypeEXT, uint64_t, size_t, int32_t,
++                                      const char* layer, const char* message, void*) {
++    std::fprintf(stderr, "[%s] %s\n", layer, message);
++    return VK_FALSE;
++}
++} // namespace
++
++int main(int argc, char** argv) {
++    if (argc < 2) { std::fprintf(stderr, "pipeline_repro shader.spv\n"); return 2; }
++    std::ifstream in(argv[1], std::ios::binary);
++    std::vector<char> bytes((std::istreambuf_iterator<char>(in)), {});
++    if (bytes.empty() || bytes.size() % 4) { std::fprintf(stderr, "bad SPIR-V file\n"); return 2; }
++
++    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
++    app.apiVersion = VK_API_VERSION_1_3;
++    // the driver's own messages (RADV reports SPIR-V translation failures through VK_EXT_debug_report)
++    const char* instanceExt = VK_EXT_DEBUG_REPORT_EXTENSION_NAME;
++    VkDebugReportCallbackCreateInfoEXT drci{VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT};
++    drci.flags = VK_DEBUG_REPORT_ERROR_BIT_EXT | VK_DEBUG_REPORT_WARNING_BIT_EXT | VK_DEBUG_REPORT_INFORMATION_BIT_EXT;
++    drci.pfnCallback = report;
++    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
++    ici.pApplicationInfo = &app;
++    ici.enabledExtensionCount = 1; ici.ppEnabledExtensionNames = &instanceExt;
++    VkInstance instance;
++    if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS) return 1;
++    VkDebugReportCallbackEXT callback = VK_NULL_HANDLE;
++    if (auto create = reinterpret_cast<PFN_vkCreateDebugReportCallbackEXT>(vkGetInstanceProcAddr(instance, "vkCreateDebugReportCallbackEXT")))
++        create(instance, &drci, nullptr, &callback);
++    uint32_t n = 0;
++    vkEnumeratePhysicalDevices(instance, &n, nullptr);
++    std::vector<VkPhysicalDevice> gpus(n);
++    vkEnumeratePhysicalDevices(instance, &n, gpus.data());
++    VkPhysicalDevice gpu = VK_NULL_HANDLE;
++    for (auto g : gpus) {
++        VkPhysicalDeviceProperties p; vkGetPhysicalDeviceProperties(g, &p);
++        if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { gpu = g; std::printf("GPU: %s\n", p.deviceName); break; }
++    }
++    if (!gpu) return 1;
++    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
++    VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
++    vkGetPhysicalDeviceProperties2(gpu, &props);
++    std::printf("driver: %s %s\n", driver.driverName, driver.driverInfo);
++
++    VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT atomic64{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT};
++    VkPhysicalDeviceFeatures2 feats{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &atomic64};
++    vkGetPhysicalDeviceFeatures2(gpu, &feats);
++    std::printf("shaderInt64 %u, shaderImageInt64Atomics %u\n", feats.features.shaderInt64, atomic64.shaderImageInt64Atomics);
++    const char* ext = VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME;
++    float priority = 1;
++    VkDeviceQueueCreateInfo q{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++    q.queueCount = 1; q.pQueuePriorities = &priority;
++    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &feats};
++    dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &q;
++    dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = &ext;
++    VkDevice device;
++    if (vkCreateDevice(gpu, &dci, nullptr, &device) != VK_SUCCESS) { std::fprintf(stderr, "no device\n"); return 1; }
++
++    VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++    smci.codeSize = bytes.size();
++    smci.pCode = reinterpret_cast<const uint32_t*>(bytes.data());
++    VkShaderModule module;
++    if (vkCreateShaderModule(device, &smci, nullptr, &module) != VK_SUCCESS) return 1;
++    VkDescriptorSetLayoutBinding bindings[2] = {
++        {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
++        {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
++    VkDescriptorSetLayoutCreateInfo dslci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
++    dslci.bindingCount = 2; dslci.pBindings = bindings;
++    VkDescriptorSetLayout dsl;
++    vkCreateDescriptorSetLayout(device, &dslci, nullptr, &dsl);
++    VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++    plci.setLayoutCount = 1; plci.pSetLayouts = &dsl;
++    VkPipelineLayout layout;
++    vkCreatePipelineLayout(device, &plci, nullptr, &layout);
++    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
++    cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main", nullptr};
++    cpci.layout = layout;
++    std::printf("creating the pipeline...\n");
++    std::fflush(stdout);
++    VkPipeline pipeline;
++    const VkResult r = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipeline);
++    std::printf("vkCreateComputePipelines: %d\n", r);
++    if (r == VK_SUCCESS) vkDestroyPipeline(device, pipeline, nullptr);
++    vkDestroyPipelineLayout(device, layout, nullptr);
++    vkDestroyDescriptorSetLayout(device, dsl, nullptr);
++    vkDestroyShaderModule(device, module, nullptr);
++    vkDestroyDevice(device, nullptr);
++    vkDestroyInstance(instance, nullptr);
++    return r == VK_SUCCESS ? 0 : 1;
++}
 diff --git a/tools/upscale_smoke.cpp b/tools/upscale_smoke.cpp
 index 7d4456b..f9d7be6 100644
 --- a/tools/upscale_smoke.cpp
