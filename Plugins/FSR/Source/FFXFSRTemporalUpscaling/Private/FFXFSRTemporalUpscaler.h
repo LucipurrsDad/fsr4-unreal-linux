@@ -72,6 +72,7 @@ public:
 	void UpdateProvider();
 
 	const TCHAR* GetDebugName() const override;
+	static bool IsInstalledForFamily(const FSceneViewFamily* Family);
 
 	void ReleaseState(FSRStateRef State);
 
@@ -112,9 +113,9 @@ public:
 
 	void SetLumenReflections(FSceneView& InView);
 
-	void SetPostProcessingInputs(FPostProcessingInputs const& Inputs);
+	void SetPostProcessingInputs(const FSceneView& View, const FPostProcessingInputs& Inputs);
 
-	void EndOfFrame();
+	void EndOfFrame(const FSceneViewFamily& Family);
 
 	void UpdateDynamicResolutionState();
 
@@ -256,20 +257,25 @@ private:
 	inline bool IsCompositeMaskUsedByCurrentUpscaler() const { return IsResourceUsedByCurrentUpscaler(FFX_API_QUERY_RESOURCE_INPUT_TRANSPARENCYCOMPOSITION); }
 	inline bool ShouldCreateUpscalingMasks() const { return IsReactiveMaskUsedByCurrentUpscaler() || IsCompositeMaskUsedByCurrentUpscaler(); }
 
-	mutable FPostProcessingInputs PostInputs;
+	struct FViewResources
+	{
+		FPostProcessingInputs PostInputs{};
+		TRefCountPtr<IPooledRenderTarget> LumenReflections;
+		FRDGTextureRef ReflectionTexture = nullptr;
+	};
+	mutable TMap<const FSceneView*, FViewResources> ViewResources;
+	uint64 LastCleanupFrame = MAX_uint64;
 	bool bDynamicResolutionEnabled = false; // Render thread
 	mutable FCriticalSection Mutex;
 	mutable TSet<FSRStateRef> AvailableStates;
 	class IFFXSharedBackend* ApiAccessor;
 	mutable class FRDGBuilder* CurrentGraphBuilder;
 	mutable const IScreenSpaceDenoiser* WrappedDenoiser;
-	mutable FRDGTextureRef ReflectionTexture;
 	mutable FTextureRHIRef SceneColorPreAlpha;
 	mutable TRefCountPtr<IPooledRenderTarget> SceneColorPreAlphaRT;
 	mutable FTextureRHIRef CustomStencil;
 	mutable TRefCountPtr<IPooledRenderTarget> CustomStencilRT;
 	mutable TRefCountPtr<IPooledRenderTarget> MotionVectorRT;
-	mutable TRefCountPtr<IPooledRenderTarget> LumenReflections;
 	mutable FRDGTextureMSAA PreAlpha;
 	mutable uint64 CurrentUsedResources;
 #if WITH_EDITOR

@@ -49,9 +49,9 @@ TAutoConsoleVariable<int32> CVarEnableFSR(
 	ECVF_RenderThreadSafe);
 
 TAutoConsoleVariable<int32> CVarEnableFSRInEditor(
-	TEXT("r.FidelityFX.FSR.EnabledInEditorViewport"),
+	TEXT("r.FidelityFX.FSR.ExperimentalEditorViewport"),
 	0,
-	TEXT("Enable FSR Upscaling in the Editor viewport by default."),
+	TEXT("Experimental FSR in ordinary level editor viewports. Does not control PIE or other gameplay viewports."),
 	ECVF_RenderThreadSafe);
 
 TAutoConsoleVariable<int32> CVarFSRAdjustMipBias(

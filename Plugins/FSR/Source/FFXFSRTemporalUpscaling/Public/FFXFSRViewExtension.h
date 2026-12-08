@@ -48,6 +48,10 @@ public:
 	void PostRenderViewFamily_RenderThread(FRHICommandListImmediate& RHICmdList, FSceneViewFamily& InViewFamily) override;
 #endif
 	void PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuilder, const FSceneView& View, const FPostProcessingInputs& Inputs) override;
+#if PLATFORM_LINUX && !UE_BUILD_SHIPPING && UE_VERSION_AT_LEAST(5, 5, 0)
+	void SubscribeToPostProcessingPass(EPostProcessingPass Pass, const FSceneView& View,
+		FPostProcessingPassDelegateArray& Callbacks, bool bIsPassEnabled) override;
+#endif
 
 private:
 	bool PreviousFSRState = false;

@@ -2,6 +2,7 @@
 #include "FFXFSR.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/FileManager.h"
+#include "HAL/IConsoleManager.h"
 #include "Interfaces/IPluginManager.h"
 #include "IVulkanDynamicRHI.h"
 #include "Misc/App.h"
@@ -18,6 +19,18 @@ DEFINE_LOG_CATEGORY_STATIC(LogFSRVulkan, Log, All);
 
 namespace
 {
+#if !UE_BUILD_SHIPPING
+TAutoConsoleVariable<int32> VulkanAuditBarrier(TEXT("r.FidelityFX.FSR.VulkanAuditBarrier"), 0,
+	TEXT("Diagnostic: add an all-writes-to-compute memory dependency immediately before the native FSR dispatch."),
+	ECVF_RenderThreadSafe);
+TAutoConsoleVariable<int32> VulkanAuditSecondary(TEXT("r.FidelityFX.FSR.VulkanAuditSecondary"), 0,
+	TEXT("Diagnostic: record SDK work in a Vulkan secondary command buffer."),
+	ECVF_RenderThreadSafe);
+TAutoConsoleVariable<int32> VulkanAuditSkipStateReset(TEXT("r.FidelityFX.FSR.VulkanAuditSkipStateReset"), 0,
+	TEXT("Diagnostic: omit the engine's external compute state reset."),
+	ECVF_RenderThreadSafe);
+#endif
+
 FString GetRuntimePath()
 {
 	return FPaths::ConvertRelativePathToFull(
@@ -38,6 +51,15 @@ public:
 	{
 		IVulkanDynamicRHI& RHI = *GetIVulkanDynamicRHI();
 		const FString Path = GetRuntimePath();
+
+#if !UE_BUILD_SHIPPING
+		if (FParse::Param(FCommandLine::Get(), TEXT("FsrAuditNoParallelRenderPasses")))
+		{
+			UE_LOG(LogFSRVulkan, Display, TEXT("Vulkan parallel-render-pass probe: render passes=%d, parallel RHI execution=%d"),
+				int32(GRHISupportsParallelRenderPasses), int32(GRHISupportsParallelRHIExecute));
+			GRHISupportsParallelRenderPasses = false;
+		}
+#endif
 
 		bool bHasFeatures = false;
 #if PLATFORM_LINUX
@@ -79,12 +101,18 @@ public:
 		Queues.SetNum(QueueCount);
 		QueueProperties(Device.vkPhysicalDevice, &QueueCount, Queues.GetData());
 		const uint32 GraphicsFamily = RHI.RHIGetGraphicsQueueFamilyIndex();
+#if !UE_BUILD_SHIPPING
+		GraphicsQueueFamily = GraphicsFamily;
+#endif
 		TimestampBits = Queues.IsValidIndex(GraphicsFamily) ? Queues[GraphicsFamily].timestampValidBits : 0;
 		CreatePool = VulkanProc<PFN_vkCreateQueryPool>("vkCreateQueryPool");
 		DestroyPool = VulkanProc<PFN_vkDestroyQueryPool>("vkDestroyQueryPool");
 		GetTimestamps = VulkanProc<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults");
 		ResetTimestamps = VulkanProc<PFN_vkCmdResetQueryPool>("vkCmdResetQueryPool");
 		WriteTimestamp = VulkanProc<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp");
+#if !UE_BUILD_SHIPPING
+		PipelineBarrier = VulkanProc<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier");
+#endif
 
 		if (bHasFeatures)
 		{
@@ -170,6 +198,9 @@ public:
 		{
 			DestroyPool(Device.vkDevice, Timer.Pool, nullptr);
 		}
+#if !UE_BUILD_SHIPPING
+		DestroyCommandPool(Timer);
+#endif
 		const auto Result = Api.Destroy(Context, nullptr);
 		UE_LOG(LogFSRVulkan, Verbose, TEXT("FSR %s context destruction result=%u"), *Api.Providers.Find(Timer.ProviderId).Version, Result);
 		return Result;
@@ -219,7 +250,21 @@ public:
 			ResetTimestamps(Cmd, Timer->Pool, 0, 2);
 			WriteTimestamp(Cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, Timer->Pool, 0);
 		}
-		const auto Result = Api.Dispatch(Context, Header);
+#if !UE_BUILD_SHIPPING
+		if (VulkanAuditBarrier.GetValueOnAnyThread() && PipelineBarrier)
+		{
+			VkMemoryBarrier Barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+			Barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+			Barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			PipelineBarrier(Cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				0, 1, &Barrier, 0, nullptr, 0, nullptr);
+		}
+#endif
+		const auto Result =
+#if !UE_BUILD_SHIPPING
+			VulkanAuditSecondary.GetValueOnAnyThread() ? DispatchSecondary(Context, Params, Cmd, *Timer, CompletionFence) :
+#endif
+			Api.Dispatch(Context, Header);
 		if (Sample)
 		{
 			WriteTimestamp(Cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, Timer->Pool, 1);
@@ -261,8 +306,10 @@ public:
 		return ffxApiGetResourceVK(reinterpret_cast<void*>(Image), Resource, State);
 	}
 
-	FfxCommandList GetNativeCommandBuffer(FRHICommandListImmediate&, FRHITexture*) override
+	FfxCommandList GetNativeCommandBuffer(FRHICommandListImmediate& RHICmdList, FRHITexture*) override
 	{
+		checkf(&RHICmdList.GetContext().GetLowestLevelContext() == GDynamicRHI->RHIGetDefaultContext(),
+			TEXT("FSR Vulkan must dispatch on the RHI context that recorded its RDG resource transitions."));
 		return GetIVulkanDynamicRHI()->RHIGetActiveVkCommandBuffer();
 	}
 
@@ -270,6 +317,12 @@ public:
 	{
 		RHICmdList.EnqueueLambda([](FRHICommandListImmediate&)
 		{
+#if !UE_BUILD_SHIPPING
+			if (VulkanAuditSkipStateReset.GetValueOnAnyThread())
+			{
+				return;
+			}
+#endif
 			auto* RHI = GetIVulkanDynamicRHI();
 			RHI->RHIFinishExternalComputeWork(RHI->RHIGetActiveVkCommandBuffer());
 		});
@@ -285,12 +338,15 @@ public:
 		{
 			RHICmdList.SubmitAndBlockUntilGPUIdle();
 			FScopeLock Lock(&ApiMutex);
-			for (const auto& Pair : Timers)
+			for (auto& Pair : Timers)
 			{
 				if (Pair.Value.Pool)
 				{
 					DestroyPool(Device.vkDevice, Pair.Value.Pool, nullptr);
 				}
+#if !UE_BUILD_SHIPPING
+				DestroyCommandPool(Pair.Value);
+#endif
 				ffxContext Context = Pair.Key;
 				const auto Result = Api.Destroy(&Context, nullptr);
 				UE_LOG(LogFSRVulkan, Display, TEXT("FSR %s context destruction at shutdown: %u"),
@@ -308,7 +364,86 @@ private:
 		VkQueryPool Pool = VK_NULL_HANDLE;
 		uint32 Frame = 0;
 		FGPUFenceRHIRef Fence;
+#if !UE_BUILD_SHIPPING
+		VkCommandPool Commands = VK_NULL_HANDLE;
+		struct FCommandSlot
+		{
+			VkCommandBuffer Buffer = VK_NULL_HANDLE;
+			FGPUFenceRHIRef Fence;
+		};
+		TArray<FCommandSlot> Slots;
+#endif
 	};
+
+#if !UE_BUILD_SHIPPING
+	void DestroyCommandPool(FDispatchTimer& Timer)
+	{
+		if (Timer.Commands)
+		{
+			VulkanProc<PFN_vkDestroyCommandPool>("vkDestroyCommandPool")(Device.vkDevice, Timer.Commands, nullptr);
+		}
+	}
+
+	ffxReturnCode_t DispatchSecondary(ffxContext* Context, ffxDispatchDescUpscale Params,
+		VkCommandBuffer Primary, FDispatchTimer& Timer, const FGPUFenceRHIRef& CompletionFence)
+	{
+		check(CompletionFence);
+		if (!Timer.Commands)
+		{
+			VkCommandPoolCreateInfo Info{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+			Info.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+			Info.queueFamilyIndex = GraphicsQueueFamily;
+			const VkResult Result = VulkanProc<PFN_vkCreateCommandPool>("vkCreateCommandPool")(
+				Device.vkDevice, &Info, nullptr, &Timer.Commands);
+			if (Result != VK_SUCCESS)
+			{
+				UE_LOG(LogFSRVulkan, Error, TEXT("Could not create FSR secondary command pool: VkResult %d."), Result);
+				return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+			}
+			UE_LOG(LogFSRVulkan, Display, TEXT("FSR native Vulkan secondary command recording active."));
+		}
+
+		auto* Slot = Timer.Slots.FindByPredicate([](const FDispatchTimer::FCommandSlot& Entry)
+		{
+			return !Entry.Fence || Entry.Fence->Poll();
+		});
+		if (!Slot)
+		{
+			Slot = &Timer.Slots.AddDefaulted_GetRef();
+			VkCommandBufferAllocateInfo Info{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+			Info.commandPool = Timer.Commands;
+			Info.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+			Info.commandBufferCount = 1;
+			const VkResult Result = VulkanProc<PFN_vkAllocateCommandBuffers>("vkAllocateCommandBuffers")(
+				Device.vkDevice, &Info, &Slot->Buffer);
+			if (Result != VK_SUCCESS)
+			{
+				Timer.Slots.Pop();
+				return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+			}
+		}
+		VkCommandBufferInheritanceInfo Inheritance{VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO};
+		VkCommandBufferBeginInfo Begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+		Begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		Begin.pInheritanceInfo = &Inheritance;
+		if (VulkanProc<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(Slot->Buffer, &Begin) != VK_SUCCESS)
+		{
+			return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+		}
+		Params.commandList = reinterpret_cast<FfxCommandList>(Slot->Buffer);
+		const auto Result = Api.Dispatch(Context, &Params.header);
+		if (VulkanProc<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(Slot->Buffer) != VK_SUCCESS)
+		{
+			return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+		}
+		if (Result == FFX_API_RETURN_OK)
+		{
+			VulkanProc<PFN_vkCmdExecuteCommands>("vkCmdExecuteCommands")(Primary, 1, &Slot->Buffer);
+			Slot->Fence = CompletionFence;
+		}
+		return Result;
+	}
+#endif
 
 	template <typename T>
 	T VulkanProc(const char* Name) const
@@ -333,6 +468,10 @@ private:
 	PFN_vkGetQueryPoolResults GetTimestamps = nullptr;
 	PFN_vkCmdResetQueryPool ResetTimestamps = nullptr;
 	PFN_vkCmdWriteTimestamp WriteTimestamp = nullptr;
+#if !UE_BUILD_SHIPPING
+	uint32 GraphicsQueueFamily = 0;
+	PFN_vkCmdPipelineBarrier PipelineBarrier = nullptr;
+#endif
 };
 
 FFXVulkanBackend Backend;

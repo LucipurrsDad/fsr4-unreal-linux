@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 2,
-	"VersionName": "4.1.2-unified.1",
+	"Version": 4,
+	"VersionName": "4.1.2-unified.3",
 	"FriendlyName": "FSR",
 	"Description": "AMD FSR 4.1.2 and FSR 3.1 temporal upscaling for Unreal Engine 5.6",
 	"Category": "Rendering",

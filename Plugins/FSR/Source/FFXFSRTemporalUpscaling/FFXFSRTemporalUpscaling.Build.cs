@@ -61,6 +61,10 @@ public class FFXFSRTemporalUpscaling : ModuleRules
 		{
 			PrivateDependencyModuleNames.Add("FFXD3D12Backend");
 		}
+		if (Target.bBuildEditor)
+		{
+			PrivateDependencyModuleNames.Add("UnrealEd");
+		}
 
 		PrecompileForTargets = PrecompileTargetsType.Any;
 	}

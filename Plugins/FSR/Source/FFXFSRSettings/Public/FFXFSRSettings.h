@@ -159,8 +159,8 @@ public:
 	UPROPERTY(Config, EditAnywhere, Category = "General Settings", meta = (ConsoleVariable = "r.FidelityFX.FSR.AutoExposure", DisplayName = "Auto Exposure", ToolTip = "Enable to use FSR's own auto-exposure, otherwise the engine's auto-exposure value is used."))
 		bool bAutoExposure;
 
-	UPROPERTY(Config, EditAnywhere, Category = "General Settings", meta = (ConsoleVariable = "r.FidelityFX.FSR.EnabledInEditorViewport", DisplayName = "Enabled in Editor Viewport", ToolTip = "When enabled use FSR Upscaling by default in the Editor viewports."))
-		bool bEnabledInEditorViewport;
+	UPROPERTY(Config, EditAnywhere, Category = "Developer Settings", meta = (ConsoleVariable = "r.FidelityFX.FSR.ExperimentalEditorViewport", DisplayName = "Experimental Level Editor Viewport FSR", ToolTip = "Opt in to experimental FSR in ordinary level editor viewports. PIE and standalone gameplay use the gameplay provider settings."))
+		bool bExperimentalEditorViewport = false;
 
 	UPROPERTY(Config, EditAnywhere, Category = "General Settings", meta = (ConsoleVariable = "r.FidelityFX.FSR.UseSSRExperimentalDenoiser", DisplayName = "Use SSR Experimental Denoiser", ToolTip = "Set to 1 to use r.SSR.ExperimentalDenoiser when FSR is enabled. This is required when r.FidelityFX.FSR.CreateReactiveMask is enabled as the FSR plugin sets r.SSR.ExperimentalDenoiser to 1 in order to capture reflection data to generate the reactive mask."))
 		bool bUseSSRExperimentalDenoiser;

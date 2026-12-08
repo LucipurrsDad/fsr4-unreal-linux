@@ -30,9 +30,103 @@
 
 #include "ScenePrivate.h"
 #include "EngineUtils.h"
+#include "Engine/GameViewportClient.h"
 #include "Engine/StaticMesh.h"
 #include "LandscapeProxy.h"
+#include "Misc/ScopeExit.h"
 #include "Components/HierarchicalInstancedStaticMeshComponent.h"
+
+#if PLATFORM_LINUX && !UE_BUILD_SHIPPING && UE_VERSION_AT_LEAST(5, 5, 0)
+#include "FFXFSRDispatchAudit.h"
+#include "FFXFSRTemporalUpscalerHistory.h"
+#include "PostProcess/PostProcessMaterialInputs.h"
+#include "RenderGraphUtils.h"
+#endif
+
+#if WITH_EDITOR
+#include "Editor.h"
+#include "Editor/EditorEngine.h"
+#include "LevelEditorViewport.h"
+#endif
+
+static TAutoConsoleVariable<int32> CVarTraceFSRViewportFamilies(
+	TEXT("r.FidelityFX.FSR.TraceViewportFamilies"), 0,
+	TEXT("Development trace: a changed positive value logs up to 300 submitted view families and their camera poses."), ECVF_Default);
+
+#if WITH_EDITOR
+static const FLevelEditorViewportClient* FindLevelEditorViewport(const FSceneViewFamily& Family, const UWorld* World)
+{
+	if (World && World->WorldType == EWorldType::Editor && GEditor)
+	{
+		for (const FLevelEditorViewportClient* Client : GEditor->GetLevelViewportClients())
+		{
+			if (Client && Client->Viewport == Family.RenderTarget && Client->GetWorld() == World)
+			{
+				return Client;
+			}
+		}
+	}
+	return nullptr;
+}
+#endif
+
+static bool IsFSRViewportEligible(const FSceneViewFamily& Family)
+{
+	const UWorld* World = Family.Scene ? Family.Scene->GetWorld() : nullptr;
+	if (!World || !Family.RenderTarget)
+	{
+		return false;
+	}
+
+	if (World->IsGameWorld())
+	{
+		const UGameViewportClient* GameViewport = World->GetGameViewport();
+		return GameViewport && GameViewport->Viewport == Family.RenderTarget;
+	}
+
+#if WITH_EDITOR
+	return CVarEnableFSRInEditor.GetValueOnGameThread() != 0 && FindLevelEditorViewport(Family, World);
+#else
+	return false;
+#endif
+}
+
+static void TraceFSRViewportFamily(const FSceneViewFamily& Family, bool bEligible)
+{
+	static int32 LastRequest = 0;
+	static int32 Remaining = 0;
+	const int32 Request = CVarTraceFSRViewportFamilies.GetValueOnGameThread();
+	if (Request != LastRequest)
+	{
+		LastRequest = Request;
+		Remaining = FMath::Clamp(Request, 0, 300);
+	}
+	if (Remaining == 0)
+	{
+		return;
+	}
+	--Remaining;
+	const UWorld* World = Family.Scene ? Family.Scene->GetWorld() : nullptr;
+	FString EditorCamera;
+#if WITH_EDITOR
+	if (const auto* Client = FindLevelEditorViewport(Family, World))
+	{
+		EditorCamera = FString::Printf(TEXT(" editor_origin=%s editor_rotation=%s"),
+			*Client->GetViewLocation().ToCompactString(), *Client->GetViewRotation().ToCompactString());
+	}
+#endif
+	for (const FSceneView* View : Family.Views)
+	{
+		if (View)
+		{
+			UE_LOG(LogFSR, Display, TEXT("FSR viewport: frame=%u family=%p target=%p world=%s type=%d eligible=%d fsr=%d aa=%d state=%p capture=%d origin=%s rotation=%s%s"),
+				Family.FrameNumber, &Family, Family.RenderTarget, *GetNameSafe(World), World ? int32(World->WorldType) : -1,
+				bEligible, FFXFSRTemporalUpscaler::IsInstalledForFamily(&Family), int32(View->AntiAliasingMethod),
+				View->State, View->bIsSceneCapture, *View->ViewMatrices.GetViewOrigin().ToCompactString(),
+				*View->ViewRotation.ToCompactString(), *EditorCamera);
+		}
+	}
+}
 
 static void ForceLandscapeHISMMobility(FSceneViewFamily& InViewFamily, ALandscapeProxy* Landscape)
 {
@@ -112,6 +206,11 @@ FFXFSRViewExtension::FFXFSRViewExtension(const FAutoRegister& AutoRegister) : FS
 
 void FFXFSRViewExtension::SetupViewFamily(FSceneViewFamily& InViewFamily)
 {
+	if (!IsFSRViewportEligible(InViewFamily))
+	{
+		return;
+	}
+
 	if (InViewFamily.GetFeatureLevel() > ERHIFeatureLevel::SM5 || (bFSRSupported && InViewFamily.GetFeatureLevel() == ERHIFeatureLevel::SM5))
 	{
 		static IConsoleVariable* CVarMinAutomaticViewMipBiasMin = IConsoleManager::Get().FindConsoleVariable(TEXT("r.ViewTextureMipBias.Min"));
@@ -124,6 +223,13 @@ void FFXFSRViewExtension::SetupViewFamily(FSceneViewFamily& InViewFamily)
 		FFXFSRTemporalUpscaler* Upscaler = FSRModuleInterface.GetFSRUpscaler();
 		check(Upscaler);
 		Upscaler->UpdateProvider();
+
+		// PIE and editor viewports run in the same process. Keep project-wide overrides
+		// out of that process; eligibility and the upscaler itself are still per family.
+		if (GIsEditor)
+		{
+			return;
+		}
 
 		const bool EnableFSR = Upscaler->IsApiSupported() && CVarEnableFSR.GetValueOnGameThread() != 0;
 
@@ -250,45 +356,49 @@ void FFXFSRViewExtension::SetupViewFamily(FSceneViewFamily& InViewFamily)
 
 void FFXFSRViewExtension::BeginRenderViewFamily(FSceneViewFamily& InViewFamily)
 {
+	const bool bEligible = IsFSRViewportEligible(InViewFamily);
+	ON_SCOPE_EXIT { TraceFSRViewportFamily(InViewFamily, bEligible); };
+	if (!bEligible)
+	{
+		return;
+	}
+
 	if (InViewFamily.GetFeatureLevel() > ERHIFeatureLevel::SM5 || (bFSRSupported && InViewFamily.GetFeatureLevel() == ERHIFeatureLevel::SM5))
 	{
 		IFFXFSRTemporalUpscalingModule& FSRModuleInterface = FModuleManager::GetModuleChecked<IFFXFSRTemporalUpscalingModule>(TEXT("FFXFSRTemporalUpscaling"));
 		FFXFSRTemporalUpscaler* Upscaler = FSRModuleInterface.GetFSRUpscaler();
-		bool IsTemporalUpscalingRequested = false;
-		bool bIsGameView = !WITH_EDITOR;
-		for (int i = 0; i < InViewFamily.Views.Num(); i++)
+		if (InViewFamily.Views.IsEmpty())
 		{
-			const FSceneView* InView = InViewFamily.Views[i];
-			if (ensure(InView))
+			return;
+		}
+		for (const FSceneView* View : InViewFamily.Views)
+		{
+			if (!View || !View->State || View->bIsSceneCapture || View->bIsReflectionCapture || View->bIsPlanarReflection
+				|| View->PrimaryScreenPercentageMethod != EPrimaryScreenPercentageMethod::TemporalUpscale)
 			{
-				if (Upscaler)
-				{
-					FGlobalShaderMap* GlobalMap = GetGlobalShaderMap(InViewFamily.GetFeatureLevel());
-					Upscaler->SetSSRShader(GlobalMap);
-				}
-
-				bIsGameView |= InView->bIsGameView;
-
-				// Don't run FSR if Temporal Upscaling is unused.
-				IsTemporalUpscalingRequested |= (InView->PrimaryScreenPercentageMethod == EPrimaryScreenPercentageMethod::TemporalUpscale);
+				return;
 			}
 		}
 
+		if (!GIsEditor)
+		{
+			Upscaler->SetSSRShader(GetGlobalShaderMap(InViewFamily.GetFeatureLevel()));
+		}
 #if WITH_EDITOR
-		IsTemporalUpscalingRequested &= Upscaler->IsEnabledInEditor();
+		if (GIsEditor && !Upscaler->IsEnabledInEditor())
+		{
+			return;
+		}
 #endif
 
-		if (IsTemporalUpscalingRequested && Upscaler->IsApiSupported() && CVarEnableFSR.GetValueOnGameThread() && (InViewFamily.GetTemporalUpscalerInterface() == nullptr))
+		if (Upscaler->IsApiSupported() && CVarEnableFSR.GetValueOnGameThread() && !InViewFamily.GetTemporalUpscalerInterface())
 		{
-			if (!WITH_EDITOR || (CVarEnableFSRInEditor.GetValueOnGameThread() == 1) || bIsGameView)
-			{
-				Upscaler->UpdateDynamicResolutionState();
+			Upscaler->UpdateDynamicResolutionState();
 #if UE_VERSION_AT_LEAST(5, 1, 0)
-				InViewFamily.SetTemporalUpscalerInterface(new FFXFSRTemporalUpscalerProxy(Upscaler));
+			InViewFamily.SetTemporalUpscalerInterface(new FFXFSRTemporalUpscalerProxy(Upscaler));
 #else
-				InViewFamily.SetTemporalUpscalerInterface(Upscaler);
+			InViewFamily.SetTemporalUpscalerInterface(Upscaler);
 #endif
-			}
 		}
 	}
 }
@@ -303,7 +413,7 @@ void FFXFSRViewExtension::PreRenderView_RenderThread(FRHICommandListImmediate& R
 	// FSR can access the previous frame of Lumen data at this point, but not later where it will be replaced with the current frame's which won't be accessible when FSR runs.
 	if (InView.GetFeatureLevel() > ERHIFeatureLevel::SM5 || (bFSRSupported && InView.GetFeatureLevel() == ERHIFeatureLevel::SM5))
 	{
-		if (CVarEnableFSR.GetValueOnAnyThread())
+		if (FFXFSRTemporalUpscaler::IsInstalledForFamily(InView.Family))
 		{
 			IFFXFSRTemporalUpscalingModule& FSRModuleInterface = FModuleManager::GetModuleChecked<IFFXFSRTemporalUpscalingModule>(TEXT("FFXFSRTemporalUpscaling"));
 			FSRModuleInterface.GetFSRUpscaler()->SetLumenReflections(InView);
@@ -317,13 +427,37 @@ void FFXFSRViewExtension::PrePostProcessPass_RenderThread(FRDGBuilder& GraphBuil
 	// FSR requires the separate translucency data which is only available through the post-inputs so bind them to the upscaler now.
 	if (View.GetFeatureLevel() > ERHIFeatureLevel::SM5 || (bFSRSupported && View.GetFeatureLevel() == ERHIFeatureLevel::SM5))
 	{
-		if (CVarEnableFSR.GetValueOnAnyThread())
+		if (FFXFSRTemporalUpscaler::IsInstalledForFamily(View.Family))
 		{
 			IFFXFSRTemporalUpscalingModule& FSRModuleInterface = FModuleManager::GetModuleChecked<IFFXFSRTemporalUpscalingModule>(TEXT("FFXFSRTemporalUpscaling"));
-			FSRModuleInterface.GetFSRUpscaler()->SetPostProcessingInputs(Inputs);
+			FSRModuleInterface.GetFSRUpscaler()->SetPostProcessingInputs(View, Inputs);
 		}
 	}
 }
+
+#if PLATFORM_LINUX && !UE_BUILD_SHIPPING && UE_VERSION_AT_LEAST(5, 5, 0)
+void FFXFSRViewExtension::SubscribeToPostProcessingPass(EPostProcessingPass Pass, const FSceneView& View,
+	FPostProcessingPassDelegateArray& Callbacks, bool bIsPassEnabled)
+{
+	if (Pass != EPostProcessingPass::AfterDOF || !(FFXFSRDispatchAudit::VulkanHandoffMode() & 1024))
+	{
+		return;
+	}
+	const auto* Upscaler = View.Family->GetTemporalUpscalerInterface();
+	if (!Upscaler || Upscaler->GetDebugName() != FFXFSRTemporalUpscalerHistory::GetUpscalerName())
+	{
+		return;
+	}
+	Callbacks.Add(FPostProcessingPassDelegate::CreateLambda(
+		[](FRDGBuilder& GraphBuilder, const FSceneView&, const FPostProcessMaterialInputs& Inputs)
+		{
+			const FScreenPassTexture Source = Inputs.ReturnUntouchedSceneColorForPostProcessing(GraphBuilder);
+			FRDGTextureRef Copy = GraphBuilder.CreateTexture(Source.Texture->Desc, TEXT("FSRAudit.PreTranslucencyColor"));
+			AddCopyTexturePass(GraphBuilder, Source.Texture, Copy);
+			return FScreenPassTexture(Copy, Source.ViewRect);
+		}));
+}
+#endif
 
 #if UE_VERSION_AT_LEAST(5, 0, 0)
 void FFXFSRViewExtension::PostRenderViewFamily_RenderThread(FRenderGraphType& GraphBuilder, FSceneViewFamily& InViewFamily)
@@ -336,6 +470,6 @@ void FFXFSRViewExtension::PostRenderViewFamily_RenderThread(FRHICommandListImmed
 	{
 		IFFXFSRTemporalUpscalingModule& FSRModuleInterface = FModuleManager::GetModuleChecked<IFFXFSRTemporalUpscalingModule>(TEXT("FFXFSRTemporalUpscaling"));
 		// We have to call this every frame, regardless of the value of r.FidelityFX.FSR.Enabled, to prevent the upscaler from potentially using stale transient resources.
-		FSRModuleInterface.GetFSRUpscaler()->EndOfFrame();
+		FSRModuleInterface.GetFSRUpscaler()->EndOfFrame(InViewFamily);
 	}
 }

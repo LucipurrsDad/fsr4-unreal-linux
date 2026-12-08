@@ -23,6 +23,7 @@
 #include "FFXFSRTemporalUpscalerProxy.h"
 #include "FFXFSRTemporalUpscaling.h"
 #include "FFXFSRInclude.h"
+#include "FFXFSRDispatchAudit.h"
 #include "FFXFSRTemporalUpscalerHistory.h"
 #if UE_VERSION_OLDER_THAN(5, 0, 0)
 #include "ScreenSpaceDenoise.h"
@@ -480,8 +481,84 @@ static bool IsUsingLumenReflections(const FViewInfo& View)
 #endif
 
 //------------------------------------------------------------------------------------------------------
-// Definition of inputs & outputs for the FSR FX pass used to copy the SceneColor.
+// Diagnostics can record preparation inline while preserving the declared RDG dependencies.
 //------------------------------------------------------------------------------------------------------
+template <typename TShader>
+void AddFSRPreparationPass(FRDGBuilder& GraphBuilder, FRDGEventName&& Name,
+	const TShaderRef<TShader>& Shader, typename TShader::FParameters* Parameters,
+	FIntVector GroupCount, bool bInline)
+{
+	if (!bInline)
+	{
+		FComputeShaderUtils::AddPass(GraphBuilder, MoveTemp(Name), Shader, Parameters, GroupCount);
+		return;
+	}
+
+	ClearUnusedGraphResources(Shader, Parameters);
+	GraphBuilder.AddPass(MoveTemp(Name), Parameters, ERDGPassFlags::Compute,
+		[Shader, Parameters, GroupCount](FRHICommandListImmediate& RHICmdList)
+		{
+			FComputeShaderUtils::Dispatch(RHICmdList, Shader, *Parameters, GroupCount);
+		});
+}
+
+// Definition of inputs & outputs for the FSR pass used by the native backends.
+struct FFXFSRPass
+{
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		RDG_TEXTURE_ACCESS_DYNAMIC(ColorTexture)
+		RDG_TEXTURE_ACCESS_DYNAMIC(DepthTexture)
+		RDG_TEXTURE_ACCESS_DYNAMIC(VelocityTexture)
+		RDG_TEXTURE_ACCESS_DYNAMIC(ExposureTexture)
+		RDG_TEXTURE_ACCESS_DYNAMIC(ReactiveMaskTexture)
+		RDG_TEXTURE_ACCESS_DYNAMIC(CompositeMaskTexture)
+		RDG_TEXTURE_ACCESS_DYNAMIC(OutputTexture)
+	END_SHADER_PARAMETER_STRUCT()
+};
+
+struct FFSRDispatchResources
+{
+	explicit FFSRDispatchResources(const FFXFSRPass::FParameters& Pass)
+		: Color(Pass.ColorTexture->GetRHI())
+		, Depth(Pass.DepthTexture->GetRHI())
+		, Motion(Pass.VelocityTexture->GetRHI())
+		, Output(Pass.OutputTexture->GetRHI())
+		, Exposure(Pass.ExposureTexture ? Pass.ExposureTexture->GetRHI() : nullptr)
+		, Reactive(Pass.ReactiveMaskTexture ? Pass.ReactiveMaskTexture->GetRHI() : nullptr)
+		, Composition(Pass.CompositeMaskTexture ? Pass.CompositeMaskTexture->GetRHI() : nullptr)
+	{}
+
+	void SetNativeResources(IFFXSharedBackend& Backend, ffxDispatchDescUpscale& Dispatch) const
+	{
+		constexpr auto Read = FFX_API_RESOURCE_STATE_COMPUTE_READ;
+		Dispatch.color = Backend.GetNativeResource(Color, Read);
+		Dispatch.depth = Backend.GetNativeResource(Depth, Read);
+		Dispatch.motionVectors = Backend.GetNativeResource(Motion, Read);
+		Dispatch.output = Backend.GetNativeResource(Output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+		if (Exposure)
+		{
+			Dispatch.exposure = Backend.GetNativeResource(Exposure, Read);
+		}
+		if (Reactive)
+		{
+			Dispatch.reactive = Backend.GetNativeResource(Reactive, Read);
+		}
+		if (Composition)
+		{
+			Dispatch.transparencyAndComposition = Backend.GetNativeResource(Composition, Read);
+		}
+	}
+
+	FTextureRHIRef Color;
+	FTextureRHIRef Depth;
+	FTextureRHIRef Motion;
+	FTextureRHIRef Output;
+	FTextureRHIRef Exposure;
+	FTextureRHIRef Reactive;
+	FTextureRHIRef Composition;
+};
+
+// Definition of inputs & outputs for the FSR FX pass used to copy the SceneColor.
 struct FFXFSRFXPass
 {
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
@@ -494,6 +571,19 @@ struct FFXFSRFXPass
 // The only way to gather all translucency contribution is to compare the SceneColor data prior and after translucency.
 // This requires using the FFXSystemInterface which provides a callback invoked after completing opaque rendering of SceneColor.
 //------------------------------------------------------------------------------------------------------
+#if UE_VERSION_AT_LEAST(5, 3, 0)
+struct FFXFSRFrameTextures
+{
+	struct FFamilyTextures
+	{
+		FRDGTextureRef OpaqueColor = nullptr;
+		FRDGTextureRef CustomStencil = nullptr;
+	};
+	TMap<const FSceneViewFamily*, FFamilyTextures> Families;
+};
+RDG_REGISTER_BLACKBOARD_STRUCT(FFXFSRFrameTextures)
+#endif
+
 class FFXFSRFXSystem : public FFXSystemInterface
 {
 	FGPUSortManager* GPUSortManager;
@@ -562,6 +652,7 @@ public:
 		if (Upscaler->ShouldCreateUpscalingMasks() && CVarFSRCreateReactiveMask.GetValueOnRenderThread() && Upscaler->IsApiSupported() && (CVarEnableFSR.GetValueOnRenderThread()) && Views.Num() > 0)
 		{
 			const FSceneTextures* SceneTextures = nullptr;
+			const FSceneViewFamily* Family = nullptr;
 			FIntPoint SceneColorSize = FIntPoint::ZeroValue;
 			for (auto const& SceneView : Views)
 			{
@@ -570,32 +661,52 @@ public:
 					continue;
 
 				const FViewInfo& View = (FViewInfo&)(SceneView);
+#else
+				auto const& View = SceneView;
+#endif
+				if (!FFXFSRTemporalUpscaler::IsInstalledForFamily(View.Family) || View.bIsSceneCapture
+					|| (Family && Family != View.Family))
+				{
+					return;
+				}
+				Family = View.Family;
+#if UE_VERSION_AT_LEAST(5, 3, 0)
 				if (!SceneTextures)
 				{
 					SceneTextures = ((FViewFamilyInfo*)View.Family)->GetSceneTexturesChecked();
 				}
-#else
-				auto const& View = SceneView;
 #endif
 				SceneColorSize.X = FMath::Max(SceneColorSize.X, View.ViewRect.Max.X);
 				SceneColorSize.Y = FMath::Max(SceneColorSize.Y, View.ViewRect.Max.Y);
+			}
+			if (!Family || SceneColorSize.X <= 0 || SceneColorSize.Y <= 0)
+			{
+				return;
+			}
 
-				if (View.bIsSceneCapture)
+#if UE_VERSION_AT_LEAST(5, 3, 0)
+			check(SceneTextures);
+			const FRDGTextureRef Opaque = SceneTextures->Color.Target;
+			auto& Resources = GraphBuilder.Blackboard.GetOrCreate<FFXFSRFrameTextures>().Families.FindOrAdd(Family);
+			Resources.OpaqueColor = GraphBuilder.CreateTexture(Opaque->Desc, TEXT("FFXFSRSceneColorPreAlpha"));
+			AddCopyTexturePass(GraphBuilder, Opaque, Resources.OpaqueColor);
+
+			const auto& CustomDepth = SceneTextures->CustomDepth;
+			if (CVarFSRCustomStencilMask.GetValueOnRenderThread() != 0)
+			{
+				const FRDGTextureRef Stencil = CustomDepth.bSeparateStencilBuffer
+					? (CustomDepth.Stencil ? CustomDepth.Stencil->GetParent() : nullptr) : CustomDepth.Depth;
+				if (Stencil && HasBeenProduced(Stencil))
 				{
-					return;
+					Resources.CustomStencil = GraphBuilder.CreateTexture(Stencil->Desc, TEXT("FFXFSRCustomStencil"));
+					AddCopyTexturePass(GraphBuilder, Stencil, Resources.CustomStencil);
 				}
 			}
-			check(SceneColorSize.X > 0 && SceneColorSize.Y > 0);
+#else
 
 #if UE_VERSION_AT_LEAST(5, 1, 0)
-#if UE_VERSION_AT_LEAST(5, 8, 0)
-			FRHIUniformBuffer* ViewUniformBuffer = SceneUniformBuffer.GetBuffer(GraphBuilder)->GetRHI();
-#elif UE_VERSION_AT_LEAST(5, 3, 0)
-			FRHIUniformBuffer* ViewUniformBuffer = SceneUniformBuffer.GetBufferRHI(GraphBuilder);
-#else
 			FRHIUniformBuffer* ViewUniformBuffer = GetReferenceViewUniformBuffer(Views);
 			SceneTextures = GetViewFamilyInfo(Views).GetSceneTexturesChecked();
-#endif
 			check(SceneTextures);
 
 			FRDGTextureMSAA PreAlpha = SceneTextures->Color;
@@ -734,6 +845,7 @@ public:
 					Upscaler->CopyOpaqueSceneColor(RHICmdList, ViewUniformBuffer, nullptr, this->SceneTexturesUniformParams);
 				}
 			);
+#endif
 		}
 	}
 #else
@@ -770,21 +882,9 @@ public:
 };
 FName const FFXFSRFXSystem::FXName(TEXT("FFXFSRFXSystem"));
 
-//------------------------------------------------------------------------------------------------------
-// Definition of inputs & outputs for the FSR pass used by the native backends.
-//------------------------------------------------------------------------------------------------------
-struct FFXFSRPass
-{
-	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
-		RDG_TEXTURE_ACCESS(ColorTexture, ERHIAccess::SRVMask)
-		RDG_TEXTURE_ACCESS(DepthTexture, ERHIAccess::SRVMask)
-		RDG_TEXTURE_ACCESS(VelocityTexture, ERHIAccess::SRVMask)
-		RDG_TEXTURE_ACCESS(ExposureTexture, ERHIAccess::SRVMask)
-		RDG_TEXTURE_ACCESS(ReactiveMaskTexture, ERHIAccess::SRVMask)
-		RDG_TEXTURE_ACCESS(CompositeMaskTexture, ERHIAccess::SRVMask)
-		RDG_TEXTURE_ACCESS(OutputTexture, ERHIAccess::UAVMask)
-	END_SHADER_PARAMETER_STRUCT()
-};
+BEGIN_SHADER_PARAMETER_STRUCT(FFXFSRTransitionProbe, )
+	RDG_TEXTURE_ACCESS(Depth, ERHIAccess::CopySrc)
+END_SHADER_PARAMETER_STRUCT()
 
 //------------------------------------------------------------------------------------------------------
 // FFXFSRTemporalUpscaler implementation.
@@ -793,11 +893,8 @@ FFXFSRTemporalUpscaler::FFXFSRTemporalUpscaler()
 : ApiAccessor(nullptr)
 , CurrentGraphBuilder(nullptr)
 , WrappedDenoiser(nullptr)
-, ReflectionTexture(nullptr)
 , CurrentUsedResources(0)
 {
-	FMemory::Memzero(PostInputs);
-
 	PreAlpha.Target = nullptr;
 	PreAlpha.Resolve = nullptr;
 
@@ -985,6 +1082,12 @@ void FFXFSRTemporalUpscaler::OnChangeFFXFSREnabled(IConsoleVariable* Var)
 	}
 }
 
+bool FFXFSRTemporalUpscaler::IsInstalledForFamily(const FSceneViewFamily* Family)
+{
+	const auto* Upscaler = Family ? Family->GetTemporalUpscalerInterface() : nullptr;
+	return Upscaler && Upscaler->GetDebugName() == FFXFSRTemporalUpscalerHistory::GetUpscalerName();
+}
+
 void FFXFSRTemporalUpscaler::OnChangeFFXFSRQualityMode(IConsoleVariable*)
 {
 	if (bScreenPercentageOverridden)
@@ -1164,6 +1267,11 @@ void FFXFSRTemporalUpscaler::AddPasses(
 #else
 	const FFXFSRView& View = SceneView;
 #endif
+	const FViewResources& Resources = ViewResources.FindChecked(&View);
+	const FPostProcessingInputs& PostInputs = Resources.PostInputs;
+#if UE_VERSION_AT_LEAST(5, 3, 0)
+	const auto SceneSnapshots = GraphBuilder.Blackboard.GetOrCreate<FFXFSRFrameTextures>().Families.FindRef(View.Family);
+#endif
 
 	// In the MovieRenderPipeline the output extents can be smaller than the input, FSR doesn't handle that.
 	// In that case we shall fall back to the default upscaler so we render properly.
@@ -1199,6 +1307,8 @@ void FFXFSRTemporalUpscaler::AddPasses(
 #endif
 
 		CurrentGraphBuilder = &GraphBuilder;
+		const int32 HandoffMode = FFXFSRDispatchAudit::VulkanHandoffMode();
+		const bool bInlinePreparation = (HandoffMode & 128) != 0;
 #if UE_VERSION_OLDER_THAN(5, 0, 0)
 		IFFXSharedBackend::SetGraphBuilder(&GraphBuilder);
 #endif
@@ -1215,6 +1325,17 @@ void FFXFSRTemporalUpscaler::AddPasses(
 		FRDGTextureRef SceneColor = PassInputs.SceneColorTexture;
 		FRDGTextureRef SceneDepth = PassInputs.SceneDepthTexture;
 		FRDGTextureRef VelocityTexture = PassInputs.SceneVelocityTexture;
+#endif
+		const FRDGTextureRef OriginalSceneColor = SceneColor;
+		if (HandoffMode & 512)
+		{
+			GraphBuilder.ConvertToExternalTexture(OriginalSceneColor);
+		}
+#if UE_VERSION_AT_LEAST(5, 5, 0)
+		if (HandoffMode & 2048)
+		{
+			SceneColor = FFXFSRDispatchAudit::Recompose(GraphBuilder, View, PostInputs.TranslucencyViewResourcesMap, OriginalSceneColor);
+		}
 #endif
 
 		// Quantize the buffers to match UE behavior
@@ -1306,7 +1427,7 @@ void FFXFSRTemporalUpscaler::AddPasses(
 						GBufferD = GraphBuilder.RegisterExternalTexture(GSystemTextures.BlackDummy);
 					}
 
-					FRDGTextureRef Reflections = ReflectionTexture;
+					FRDGTextureRef Reflections = Resources.ReflectionTexture;
 					if (!Reflections)
 					{
 						Reflections = GraphBuilder.RegisterExternalTexture(GSystemTextures.BlackDummy);
@@ -1321,6 +1442,12 @@ void FFXFSRTemporalUpscaler::AddPasses(
 						FRDGTextureRef CustomDepthSceneTexture = (*PostInputs.SceneTextures)->CustomDepthTexture;
 						FRDGTextureSRVDesc CustomStencilDesc = FRDGTextureSRVDesc::CreateWithPixelFormat(CustomDepthSceneTexture, PF_X24_G8);
 						CustomStencilRef = GraphBuilder.CreateSRV(CustomStencilDesc);
+					}
+#elif UE_VERSION_AT_LEAST(5, 3, 0)
+					if (SceneSnapshots.CustomStencil)
+					{
+						FRDGTextureSRVDesc CustomDepthSRV = FRDGTextureSRVDesc::CreateWithPixelFormat(SceneSnapshots.CustomStencil, PF_X24_G8);
+						CustomStencilRef = GraphBuilder.CreateSRV(CustomDepthSRV);
 					}
 #else
 					if (CustomStencilRT)
@@ -1382,11 +1509,15 @@ void FFXFSRTemporalUpscaler::AddPasses(
 					}
 #endif
 
-					if (SceneColorPreAlphaRT)
+#if UE_VERSION_AT_LEAST(5, 3, 0)
+					FRDGTextureRef SceneColorPreAlphaRDG = SceneSnapshots.OpaqueColor;
+#else
+					FRDGTextureRef SceneColorPreAlphaRDG = SceneColorPreAlphaRT
+						? GraphBuilder.RegisterExternalTexture(SceneColorPreAlphaRT) : nullptr;
+#endif
+					if (SceneColorPreAlphaRDG)
 					{
-						FRDGTextureRef SceneColorPreAlphaRDG = GraphBuilder.RegisterExternalTexture(SceneColorPreAlphaRT);
-
-						if (SceneColorPreAlphaRT->GetDesc().Format != SceneColorFormat)
+						if (SceneColorPreAlphaRDG->Desc.Format != SceneColorFormat)
 						{
 							FRDGTextureRef SceneColorPreAlphaTemp = GraphBuilder.CreateTexture(SceneColorDesc, TEXT("FFXFSRSceneColorPreAlphaTemp"));
 							AddDrawTexturePass(GraphBuilder, View, SceneColorPreAlphaRDG, SceneColorPreAlphaTemp, FIntPoint::ZeroValue, FIntPoint::ZeroValue, SceneColorPreAlphaRDG->Desc.Extent);
@@ -1409,9 +1540,9 @@ void FFXFSRTemporalUpscaler::AddPasses(
 					CurrentLumenSpecular = GraphBulderAccessor.FindTexture(TEXT("Lumen.Reflections.SpecularIndirect"));
 #endif
 #if UE_VERSION_AT_LEAST(5, 0, 0)
-					if ((CurrentLumenSpecular || LumenReflections.IsValid()) && bHistoryValid && IsUsingLumenReflections(View))
+					if ((CurrentLumenSpecular || Resources.LumenReflections.IsValid()) && bHistoryValid && IsUsingLumenReflections(View))
 					{
-						LumenSpecular = CurrentLumenSpecular ? CurrentLumenSpecular : GraphBuilder.RegisterExternalTexture(LumenReflections);
+						LumenSpecular = CurrentLumenSpecular ? CurrentLumenSpecular : GraphBuilder.RegisterExternalTexture(Resources.LumenReflections);
 					}
 					else
 #endif
@@ -1456,13 +1587,14 @@ void FFXFSRTemporalUpscaler::AddPasses(
 					PassParameters->ReactiveShadingModelID = (uint32)CVarFSRReactiveMaskReactiveShadingModelID.GetValueOnRenderThread();
 
 					TShaderMapRef<FFXFSRCreateReactiveMaskCS> ComputeShaderFSR(View.ShaderMap);
-					FComputeShaderUtils::AddPass(
+					AddFSRPreparationPass(
 						GraphBuilder,
 						RDG_EVENT_NAME("FidelityFX-FSR/CreateReactiveMask (CS)"),
 						ComputeShaderFSR,
 						PassParameters,
 						FComputeShaderUtils::GetGroupCount(FIntVector(InputExtents.X, InputExtents.Y, 1),
-							FIntVector(FFXFSRConvertVelocityCS::ThreadgroupSizeX, FFXFSRConvertVelocityCS::ThreadgroupSizeY, FFXFSRConvertVelocityCS::ThreadgroupSizeZ))
+							FIntVector(FFXFSRConvertVelocityCS::ThreadgroupSizeX, FFXFSRConvertVelocityCS::ThreadgroupSizeY, FFXFSRConvertVelocityCS::ThreadgroupSizeZ)),
+						bInlinePreparation
 					);
 				}
 #if UE_VERSION_AT_LEAST(5, 2, 0)
@@ -1504,13 +1636,14 @@ void FFXFSRTemporalUpscaler::AddPasses(
 			}
 
 			TShaderMapRef<FFXFSRDeDitherCS> ComputeShaderFSR(View.ShaderMap);
-			FComputeShaderUtils::AddPass(
+			AddFSRPreparationPass(
 				GraphBuilder,
 				RDG_EVENT_NAME("FidelityFX-FSR/DeDither (CS)"),
 				ComputeShaderFSR,
 				PassParameters,
 				FComputeShaderUtils::GetGroupCount(FIntVector(SceneColor->Desc.Extent.X, SceneColor->Desc.Extent.Y, 1),
-					FIntVector(FFXFSRDeDitherCS::ThreadgroupSizeX, FFXFSRDeDitherCS::ThreadgroupSizeY, FFXFSRDeDitherCS::ThreadgroupSizeZ))
+					FIntVector(FFXFSRDeDitherCS::ThreadgroupSizeX, FFXFSRDeDitherCS::ThreadgroupSizeY, FFXFSRDeDitherCS::ThreadgroupSizeZ)),
+				bInlinePreparation
 			);
 
 			SceneColor = TempSceneColor;
@@ -1554,13 +1687,14 @@ void FFXFSRTemporalUpscaler::AddPasses(
 			PassParameters->OutputDepth = GraphBuilder.CreateUAV(FsrDepth);
 
 			TShaderMapRef<FFXFSRConvertVelocityCS> ComputeShaderFSR(View.ShaderMap);
-			FComputeShaderUtils::AddPass(
+			AddFSRPreparationPass(
 				GraphBuilder,
 				RDG_EVENT_NAME("FidelityFX-FSR/ConvertVelocity (CS)"),
 				ComputeShaderFSR,
 				PassParameters,
 				FComputeShaderUtils::GetGroupCount(FIntVector(SceneDepth->Desc.Extent.X, SceneDepth->Desc.Extent.Y, 1),
-					FIntVector(FFXFSRConvertVelocityCS::ThreadgroupSizeX, FFXFSRConvertVelocityCS::ThreadgroupSizeY, FFXFSRConvertVelocityCS::ThreadgroupSizeZ))
+					FIntVector(FFXFSRConvertVelocityCS::ThreadgroupSizeX, FFXFSRConvertVelocityCS::ThreadgroupSizeY, FFXFSRConvertVelocityCS::ThreadgroupSizeZ)),
+				bInlinePreparation
 			);
 		}
 
@@ -1799,8 +1933,7 @@ void FFXFSRTemporalUpscaler::AddPasses(
 		// Organize Inputs (Part 1)
 		//   Some inputs FSR requires are available now, but will no longer be directly available once we get inside the RenderGraph.  Go ahead and collect the ones we can.
 		//---------------------------------------------------------------------------------------------------------------------------------------------------------------------
-		ffxDispatchDescUpscale* FsrDispatchParamsPtr = new ffxDispatchDescUpscale;
-		ffxDispatchDescUpscale& FsrDispatchParams = *FsrDispatchParamsPtr;
+		ffxDispatchDescUpscale FsrDispatchParams;
 		FMemory::Memzero(FsrDispatchParams);
 		{
 			FsrDispatchParams.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
@@ -1860,15 +1993,24 @@ void FFXFSRTemporalUpscaler::AddPasses(
 		//------------------------------
 		// Add FSR to the RenderGraph
 		//------------------------------
+		if (HandoffMode & 4)
+		{
+			const auto ColorCopy = GraphBuilder.CreateTexture(SceneColor->Desc, TEXT("FFXFSRColorHandoff"));
+			AddCopyTexturePass(GraphBuilder, SceneColor, ColorCopy);
+			SceneColor = ColorCopy;
+		}
+		const bool bComputeOnly = (HandoffMode & 1) != 0;
+		const ERHIAccess InputAccess = bComputeOnly ? ERHIAccess::SRVCompute : ERHIAccess::SRVMask;
 		FFXFSRPass::FParameters* PassParameters = GraphBuilder.AllocParameters<FFXFSRPass::FParameters>();
-		PassParameters->ColorTexture = SceneColor;
-		PassParameters->DepthTexture = FsrDepth;
-		PassParameters->VelocityTexture = MotionVectorTexture;
+		PassParameters->ColorTexture = FRDGTextureAccess(SceneColor, InputAccess);
+		PassParameters->DepthTexture = FRDGTextureAccess(FsrDepth, InputAccess);
+		PassParameters->VelocityTexture = FRDGTextureAccess(MotionVectorTexture, InputAccess);
+		FRDGTextureRef ExposureTexture = nullptr;
 		if (bValidEyeAdaptation)
 		{
 #if UE_VERSION_AT_LEAST(5, 2, 0)
 			FRDGTextureDesc ExposureDesc = FRDGTextureDesc::Create2D({ 1,1 }, PF_R32_FLOAT, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV);
-			FRDGTextureRef ExposureTexture = GraphBuilder.CreateTexture(ExposureDesc, TEXT("FSRExposureTexture"));
+			ExposureTexture = GraphBuilder.CreateTexture(ExposureDesc, TEXT("FSRExposureTexture"));
 
 			FFXFSRCopyExposureCS::FParameters* ExposureCopyPassParameters = GraphBuilder.AllocParameters<FFXFSRCopyExposureCS::FParameters>();
 
@@ -1876,57 +2018,112 @@ void FFXFSRTemporalUpscaler::AddPasses(
 			ExposureCopyPassParameters->ExposureTexture = GraphBuilder.CreateUAV(ExposureTexture);
 
 			TShaderMapRef<FFXFSRCopyExposureCS> ComputeShaderFSR(View.ShaderMap);
-			FComputeShaderUtils::AddPass(
+			AddFSRPreparationPass(
 				GraphBuilder,
 				RDG_EVENT_NAME("FidelityFX-FSR/CopyExposure (CS)"),
 				ComputeShaderFSR,
 				ExposureCopyPassParameters,
-				FComputeShaderUtils::GetGroupCount(FIntVector(1, 1, 1), FIntVector(1, 1, 1))
+				FIntVector(1, 1, 1),
+				bInlinePreparation
 			);
-			PassParameters->ExposureTexture = ExposureTexture;
 #else // !UE_VERSION_AT_LEAST
-			PassParameters->ExposureTexture = GetEyeAdaptationTexture(GraphBuilder, View);
+			ExposureTexture = GetEyeAdaptationTexture(GraphBuilder, View);
 #endif
 		}
 		else
 		{
 			const FRDGTextureDesc ExposureDesc = FRDGTextureDesc::Create2D({1, 1}, PF_R32_FLOAT,
 				FClearValueBinding::White, TexCreate_ShaderResource | TexCreate_UAV);
-			PassParameters->ExposureTexture = GraphBuilder.CreateTexture(ExposureDesc, TEXT("FSRUnitExposure"));
-			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(PassParameters->ExposureTexture), FVector4f(1, 1, 1, 1));
+			ExposureTexture = GraphBuilder.CreateTexture(ExposureDesc, TEXT("FSRUnitExposure"));
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(ExposureTexture), FVector4f(1, 1, 1, 1));
 		}
-		PassParameters->ReactiveMaskTexture = ReactiveMaskTexture;
-		PassParameters->CompositeMaskTexture = CompositeMaskTexture;
-		PassParameters->OutputTexture = OutputTexture;
+		PassParameters->ExposureTexture = FRDGTextureAccess(ExposureTexture, InputAccess);
+		PassParameters->ReactiveMaskTexture = FRDGTextureAccess(ReactiveMaskTexture, InputAccess);
+		PassParameters->CompositeMaskTexture = FRDGTextureAccess(CompositeMaskTexture, InputAccess);
+		PassParameters->OutputTexture = FRDGTextureAccess(OutputTexture, bComputeOnly ? ERHIAccess::UAVCompute : ERHIAccess::UAVMask);
 
 		auto* ApiAccess = ApiAccessor;
+		const bool bCaptureDispatch = FFXFSRDispatchAudit::Begin(View, FsrDispatchParams, RenderProviderId);
+		const bool bCopyInputsAfter = bCaptureDispatch && FFXFSRDispatchAudit::CopyInputsAfterDispatch();
+		const auto CaptureInputs = [this, &GraphBuilder, &View, &PostInputs, PassParameters, OriginalSceneColor]()
+		{
+			FFXFSRDispatchAudit::Copy(GraphBuilder, TEXT("color"), PassParameters->ColorTexture);
+			FFXFSRDispatchAudit::Copy(GraphBuilder, TEXT("depth"), PassParameters->DepthTexture);
+			FFXFSRDispatchAudit::Copy(GraphBuilder, TEXT("motion"), PassParameters->VelocityTexture);
+			FFXFSRDispatchAudit::Copy(GraphBuilder, TEXT("exposure"), PassParameters->ExposureTexture);
+			FFXFSRDispatchAudit::Copy(GraphBuilder, TEXT("reactive"), PassParameters->ReactiveMaskTexture);
+			FFXFSRDispatchAudit::Copy(GraphBuilder, TEXT("composition"), PassParameters->CompositeMaskTexture);
+			FFXFSRDispatchAudit::Copy(GraphBuilder, TEXT("scene_color"), OriginalSceneColor);
+#if UE_VERSION_AT_LEAST(5, 3, 0)
+			FFXFSRDispatchAudit::Copy(GraphBuilder, TEXT("scene_target"), View.GetSceneTexturesChecked()->Color.Resolve);
+#if UE_VERSION_AT_LEAST(5, 5, 0)
+			if (PostInputs.TranslucencyViewResourcesMap.IsValid())
+			{
+				const auto& Translucency = PostInputs.TranslucencyViewResourcesMap.Get(ETranslucencyPass::TPT_TranslucencyAfterDOF);
+				FFXFSRDispatchAudit::Copy(GraphBuilder, TEXT("translucency_color"), Translucency.ColorTexture.Resolve);
+				FFXFSRDispatchAudit::Copy(GraphBuilder, TEXT("translucency_modulate"), Translucency.ColorModulateTexture.Resolve);
+			}
+#endif
+#endif
+		};
+		if (bCaptureDispatch && !bCopyInputsAfter)
+		{
+			CaptureInputs();
+		}
 
-		GraphBuilder.AddPass(RDG_EVENT_NAME("FidelityFX-FSR"), PassParameters, ERDGPassFlags::Compute | ERDGPassFlags::Raster | ERDGPassFlags::SkipRenderPass, [ApiAccess, PassParameters, PrevCustomHistory, FsrDispatchParamsPtr, FSRState, Generation = RenderSelectionGeneration](FRHICommandListImmediate& RHICmdList)
+#if PLATFORM_LINUX && !UE_BUILD_SHIPPING && UE_VERSION_AT_LEAST(5, 3, 0)
+		if (HandoffMode & 4096)
+		{
+			// Keep the third-party route selected, but do not record SDK commands or report a dispatch.
+			AddDrawTexturePass(GraphBuilder, View, PassInputs.SceneColor,
+				FScreenPassRenderTarget(Outputs.FullRes, ERenderTargetLoadAction::ENoAction));
+			if (bCaptureDispatch)
+			{
+				if (bCopyInputsAfter)
+				{
+					CaptureInputs();
+				}
+				FFXFSRDispatchAudit::Copy(GraphBuilder, TEXT("output"), OutputTexture);
+			}
+			return Outputs;
+		}
+#endif
+
+		if (HandoffMode & 8)
+		{
+			auto* Probe = GraphBuilder.AllocParameters<FFXFSRTransitionProbe>();
+			Probe->Depth = FsrDepth;
+			GraphBuilder.AddPass(RDG_EVENT_NAME("FidelityFX-FSR/DepthHandoffProbe"), Probe,
+				ERDGPassFlags::Readback, [FsrDepth](FRDGAsyncTask, FRHICommandList&)
+				{
+					FsrDepth->MarkResourceAsUsed();
+				});
+		}
+		if (HandoffMode & 2)
+		{
+			GraphBuilder.AddDispatchHint();
+		}
+		const ERDGPassFlags DispatchFlags = bComputeOnly ? ERDGPassFlags::Compute
+			: ERDGPassFlags::Compute | ERDGPassFlags::Raster | ERDGPassFlags::SkipRenderPass;
+		GraphBuilder.AddPass(RDG_EVENT_NAME("FidelityFX-FSR"), PassParameters, DispatchFlags, [ApiAccess, PassParameters, PrevCustomHistory, FsrDispatchParams, FSRState, HandoffMode, Generation = RenderSelectionGeneration](FRHICommandListImmediate& RHICmdList)
 		{
 			//----------------------------------------------------------
 			// Organize Inputs (Part 2)
 			//   The remaining inputs FSR requires are available now.
 			//----------------------------------------------------------
-			ffxDispatchDescUpscale DispatchParams;
-			FMemory::Memcpy(DispatchParams, *FsrDispatchParamsPtr);
-			delete FsrDispatchParamsPtr;
-
-			DispatchParams.color = ApiAccess->GetNativeResource(PassParameters->ColorTexture->GetRHI(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-			DispatchParams.depth = ApiAccess->GetNativeResource(PassParameters->DepthTexture->GetRHI(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-			DispatchParams.motionVectors = ApiAccess->GetNativeResource(PassParameters->VelocityTexture->GetRHI(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-
-			if (PassParameters->ExposureTexture)
+			if (HandoffMode & 16)
 			{
-				DispatchParams.exposure = ApiAccess->GetNativeResource(PassParameters->ExposureTexture->GetRHI(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+				RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThread);
 			}
-			DispatchParams.output = ApiAccess->GetNativeResource(PassParameters->OutputTexture->GetRHI(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
-			if (PassParameters->ReactiveMaskTexture)
+			ffxDispatchDescUpscale DispatchParams = FsrDispatchParams;
+			TOptional<FFSRDispatchResources> DeferredResources;
+			if (HandoffMode & 256)
 			{
-				DispatchParams.reactive = ApiAccess->GetNativeResource(PassParameters->ReactiveMaskTexture->GetRHI(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+				DeferredResources.Emplace(*PassParameters);
 			}
-			if (PassParameters->CompositeMaskTexture)
+			else
 			{
-				DispatchParams.transparencyAndComposition = ApiAccess->GetNativeResource(PassParameters->CompositeMaskTexture->GetRHI(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+				FFSRDispatchResources(*PassParameters).SetNativeResources(*ApiAccess, DispatchParams);
 			}
 
 			PassParameters->ColorTexture->MarkResourceAsUsed();
@@ -1976,6 +2173,17 @@ void FFXFSRTemporalUpscaler::AddPasses(
 #endif
 
 			auto Texture = PassParameters->OutputTexture->GetRHI();
+#if PLATFORM_LINUX && !UE_BUILD_SHIPPING
+			if (HandoffMode & 8192)
+			{
+				// Keep the native pass, including its declared reads and write, in the graph.
+				const auto UAV = RHICmdList.CreateUnorderedAccessView(Texture,
+					FRHIViewDesc::CreateTextureUAV().SetDimensionFromTexture(Texture).SetMipLevel(0));
+				RHICmdList.ClearUAVFloat(UAV, FVector4f(0.0f, 0.0f, 0.0f, 1.0f));
+				ApiAccess->Flush(Texture, RHICmdList);
+				return;
+			}
+#endif
 			{
 #if FSR_USE_RHI_NEW_GPU_PROFILER
 				RHI_BREADCRUMB_EVENT_STAT(RHICmdList, FSRUpscalingDispatch, "FSRUpscalingDispatch");
@@ -1993,8 +2201,13 @@ void FFXFSRTemporalUpscaler::AddPasses(
 				// Dispatch FSR
 				//   Push the FSR algorithm directly onto the underlying graphics APIs command list.
 				//-------------------------------------------------------------------------------------
-				RHICmdList.EnqueueLambda([FSRState, DispatchParams, ApiAccess, Texture, Fence, Generation](FRHICommandListImmediate& cmd) mutable
+				RHICmdList.EnqueueLambda([FSRState, DispatchParams, ApiAccess, Texture, Fence, Generation,
+					DeferredResources = MoveTemp(DeferredResources)](FRHICommandListImmediate& cmd) mutable
 				{
+					if (DeferredResources.IsSet())
+					{
+						DeferredResources->SetNativeResources(*ApiAccess, DispatchParams);
+					}
 					DispatchParams.commandList = ApiAccess->GetNativeCommandBuffer(cmd, Texture);
 					const ffxReturnCode_t Code = ApiAccess->ffxDispatch(&FSRState->Fsr, &DispatchParams.header, Fence);
 					if (Code != FFX_API_RETURN_OK)
@@ -2020,7 +2233,24 @@ void FFXFSRTemporalUpscaler::AddPasses(
 			//   The FSR Dispatch has tampered with the state of the current command list.  Flush it all the way to the GPU so that Unreal can start anew.
 			//-----------------------------------------------------------------------------------------------------------------------------------------------
 			ApiAccess->Flush(Texture, RHICmdList);
+			if (HandoffMode & 64)
+			{
+				RHICmdList.RHIThreadFence(true);
+			}
+			if (HandoffMode & 32)
+			{
+				RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThread);
+			}
 		});
+
+		if (bCaptureDispatch)
+		{
+			FFXFSRDispatchAudit::Copy(GraphBuilder, TEXT("output"), OutputTexture);
+			if (bCopyInputsAfter)
+			{
+				CaptureInputs();
+			}
+		}
 		
 
 		FFX_RENDER_TEST_CAPTURE_PASS_BEGIN(TEXT("FFXFSRTemporalUpscaler"), GraphBuilder, 0.05f);
@@ -2241,9 +2471,9 @@ void FFXFSRTemporalUpscaler::SetLumenReflections(FSceneView& InView)
 	{
 		FReflectionTemporalState& ReflectionTemporalState = ((FSceneViewState*)InView.State)->Lumen.ReflectionState;
 #if UE_VERSION_AT_LEAST(5, 5, 0)
-		LumenReflections = ReflectionTemporalState.SpecularAndSecondMomentHistory;
+		ViewResources.FindOrAdd(&InView).LumenReflections = ReflectionTemporalState.SpecularAndSecondMomentHistory;
 #else
-		LumenReflections = ReflectionTemporalState.SpecularIndirectHistoryRT;
+		ViewResources.FindOrAdd(&InView).LumenReflections = ReflectionTemporalState.SpecularIndirectHistoryRT;
 #endif
 	}
 #endif
@@ -2252,9 +2482,9 @@ void FFXFSRTemporalUpscaler::SetLumenReflections(FSceneView& InView)
 //-------------------------------------------------------------------------------------
 // Capture the post-processing inputs structure so that the separate translucency textures are available to the reactive mask.
 //-------------------------------------------------------------------------------------
-void FFXFSRTemporalUpscaler::SetPostProcessingInputs(FPostProcessingInputs const& NewInputs)
+void FFXFSRTemporalUpscaler::SetPostProcessingInputs(const FSceneView& View, const FPostProcessingInputs& NewInputs)
 {
-	PostInputs = NewInputs;
+	ViewResources.FindOrAdd(&View).PostInputs = NewInputs;
 }
 
 //-------------------------------------------------------------------------------------
@@ -2262,18 +2492,23 @@ void FFXFSRTemporalUpscaler::SetPostProcessingInputs(FPostProcessingInputs const
 //-------------------------------------------------------------------------------------
 void FFXFSRTemporalUpscaler::ClearTransientFrameResources()
 {
-	PostInputs.SceneTextures = nullptr;
-	ReflectionTexture = nullptr;
-	LumenReflections.SafeRelease();
 	PreAlpha.Target = nullptr;
 	PreAlpha.Resolve = nullptr;
 }
 
-void FFXFSRTemporalUpscaler::EndOfFrame()
+void FFXFSRTemporalUpscaler::EndOfFrame(const FSceneViewFamily& Family)
 {
-	ClearTransientFrameResources();
-	if (!CVarEnableFSR.GetValueOnRenderThread())
+	for (const FSceneView* View : Family.Views)
 	{
+		ViewResources.Remove(View);
+	}
+	if (IsInstalledForFamily(&Family))
+	{
+		ClearTransientFrameResources();
+	}
+	if (LastCleanupFrame != GFrameCounterRenderThread)
+	{
+		LastCleanupFrame = GFrameCounterRenderThread;
 		DeferredCleanup();
 	}
 #if WITH_EDITOR
@@ -2322,13 +2557,18 @@ IScreenSpaceDenoiser::FReflectionsOutputs FFXFSRTemporalUpscaler::DenoiseReflect
 	const FReflectionsInputs& ReflectionInputs,
 	const FReflectionsRayTracingConfig RayTracingConfig) const
 {
+	if (!IsInstalledForFamily(View.Family))
+	{
+		return WrappedDenoiser->DenoiseReflections(GraphBuilder, View, PreviousViewInfos, SceneTextures, ReflectionInputs, RayTracingConfig);
+	}
+
 	IScreenSpaceDenoiser::FReflectionsOutputs Outputs;
 	Outputs.Color = ReflectionInputs.Color;
 	bool bRayTracedReflections = false;
 #if UE_VERSION_OLDER_THAN(5, 4, 0)
 	bRayTracedReflections = FFXFSRShouldRenderRayTracingReflections(View);
 #endif
-	if (!CVarEnableFSR.GetValueOnRenderThread() || bRayTracedReflections || CVarFSRUseExperimentalSSRDenoiser.GetValueOnRenderThread())
+	if (GIsEditor || !CVarEnableFSR.GetValueOnRenderThread() || bRayTracedReflections || CVarFSRUseExperimentalSSRDenoiser.GetValueOnRenderThread())
 	{
 		Outputs = WrappedDenoiser->DenoiseReflections(GraphBuilder, View, PreviousViewInfos, SceneTextures, ReflectionInputs, RayTracingConfig);
 	}
@@ -2353,7 +2593,7 @@ IScreenSpaceDenoiser::FReflectionsOutputs FFXFSRTemporalUpscaler::DenoiseReflect
 
 		Outputs.Color = TAAOutputs.SceneColor;
 	}
-	ReflectionTexture = Outputs.Color;
+	ViewResources.FindOrAdd(&View).ReflectionTexture = Outputs.Color;
 	return Outputs;
 }
 
