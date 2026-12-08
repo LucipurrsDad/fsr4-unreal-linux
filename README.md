@@ -1,4 +1,5 @@
 # Unified FSR upscaling for Unreal Engine 5.6.1
+<img width="3840" height="2160" alt="Screenshot_20261206_185950" src="https://github.com/user-attachments/assets/53aae09e-db9c-4879-85d9-efe6762e72da" />
 
 An unofficial community extension of AMD's Unreal plugin with one temporal upscaler for **FSR 4.1.2 ML** and **FSR 3.1 compute**. The Linux Vulkan backend uses [ffx-vk-linux](https://github.com/DuIslingr/ffx-vk-linux) to load AMD's original signed Vulkan DLLs in-process; Unreal and Vulkan run natively. Win64 uses AMD's native SDK binaries.
 
