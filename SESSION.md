@@ -1,3 +1,9 @@
+# Session — 2026-12-11 (later) — Release v4.2.0-linux
+
+- **Build stage:** plugin `4.2.0-linux` (Version 5) packaged with `Native/package-plugin.sh`: `artifacts/FSR-4.2.0-linux-UE5.6.1-Linux-x86_64.zip`, SHA-256 751d5bb4…075e, 294 files, integrity OK, SDK checksums OK, frame generation DLL and module present. Not run from an extracted copy (another session's editor held the single-editor slot); the runtime libraries are byte-identical to production.
+- **Fixed for the release:** `FilterPluginLinux.ini` did not list `amd_fidelityfx_framegeneration_vk.dll`, so a plugin package lacked frame generation (game packaging already staged it via Build.cs). Plugin README updated (frame generation, links to engine/driver patches; it pointed at a nonexistent `EnginePatches/` inside the plugin).
+- **Upstream report drafts** for Mesa, Epic (5 + 1 optional) and ffx-vk-linux: `~/Documents/Upstream Bug Reports/` (outside the repo, not submitted).
+
 # Session — 2026-12-11 — Repository brought up to the production state
 
 - **Build stage:** the repository's plugin tree is byte-identical to the plugin in production (the user's UE 5.6.1 game), including the frame generation module and `amd_fidelityfx_framegeneration_vk.dll` (hash matches `SDK-SHA256SUMS`). The bridge patch equals the `linux-frame-generation` fork head. Nothing was rebuilt.

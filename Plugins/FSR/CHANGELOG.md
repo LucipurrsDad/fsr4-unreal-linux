@@ -1,6 +1,9 @@
 # Changelog
 
-## Frame generation (after 4.1.2-unified.3; source only, no release archive yet)
+## 4.2.0-linux
+
+Major release: frame generation, engine and driver fixes. Upscaling is unchanged from 4.1.2-unified.3 (AMD FSR 4.1.2 and 3.1.6).
+
 
 - FSR frame generation on Linux Vulkan with both of AMD's models from the signed `amd_fidelityfx_framegeneration_vk.dll` (SDK 2.4.0): FSR 4.0.2 ML and FSR 3.1.6, through AMD's frame generation swapchain 4.0.0. New module `FFXFrameGeneration` (PostSplashScreen) swaps Unreal's exported VulkanRHI swapchain entry points for the frame generation swapchain's; no engine patch.
 - `r.FidelityFX.FG.Mode` 0 Off / 1 Automatic / 3 FSR 3 / 4 FSR 4 ML (explicit requests never fall back), `r.FidelityFX.FG.Swapchain` (startup), `-FSRFrameGeneration`, player setting `[FidelityFX.FrameGeneration] Mode` in the game user settings. Read-only `r.FidelityFX.FG.Status`, `.ActiveVersion`, `.RenderedFPS`, `.PresentedFPS`; a `FG health` log line every 5 s. Debug: `r.FidelityFX.FG.Debug`, `r.FidelityFX.FG.AllowAsync`.

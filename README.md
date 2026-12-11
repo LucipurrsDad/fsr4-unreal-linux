@@ -24,7 +24,7 @@ Linux ML needs the SDK's exact `4.1.2` provider (`f5a5ca1e01001002`) plus FP8, c
 
 The Linux package contains only Linux Vulkan runtime assets and their notices. The prebuilt bridge from CachyOS needs compatible system libraries (including glibc 2.43, OpenSSL 4.1, SPIRV-Tools and libdrm). Rebuild the native runtime against your distro if needed.
 
-The published release archive (`v4.1.2-linux`) predates frame generation. For frame generation, build from source (below) until a new archive is published.
+Release `v4.2.0-linux` includes frame generation. The earlier `v4.1.2-linux` archive is upscaling only.
 
 For UE 5.6.1 Linux Vulkan projects, review the [engine fixes](#engine-fixes-ue-561) and apply the ones your project needs before qualifying your game. The packaging helper does not patch Unreal. A matching engine CL or plugin version is insufficient to detect the repair in a running binary.
 
@@ -114,7 +114,7 @@ To build and cook:
 "$PWD/artifacts/package/Linux/FsrVulkanTest.sh" -vulkan
 ```
 
-To build the **Linux release asset**, run `bash Native/package-plugin.sh "$UE"` after preparing the runtime. It builds the Linux plugin with UAT, checks the staged SDK DLLs, and writes `artifacts/FSR-4.1.2-unified.3-UE5.6.1-Linux-x86_64.zip` with `FSR/` as its top-level folder.
+To build the **Linux release asset**, run `bash Native/package-plugin.sh "$UE"` after preparing the runtime. It builds the Linux plugin with UAT, checks the staged SDK DLLs, and writes `artifacts/FSR-4.2.0-linux-UE5.6.1-Linux-x86_64.zip` with `FSR/` as its top-level folder.
 
 ### Editor viewport policy
 

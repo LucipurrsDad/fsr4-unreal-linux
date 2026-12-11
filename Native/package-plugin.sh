@@ -10,7 +10,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 ue=$(realpath -e -- "$1")
 plugin="$root/Plugins/FSR"
 output="$root/artifacts"
-name=FSR-4.1.2-unified.3-UE5.6.1-Linux-x86_64
+name=FSR-4.2.0-linux-UE5.6.1-Linux-x86_64
 
 check_runtime() (
     local packaged_plugin=$1
