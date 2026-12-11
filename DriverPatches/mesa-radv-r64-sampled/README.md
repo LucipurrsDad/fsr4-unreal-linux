@@ -16,7 +16,11 @@ returns bit-exact results.
 - Lowers a 64-bit texel fetch to two 32-bit fetches plus a pack in RADV (the same 2×32 addressing RADV already uses
   for 64-bit storage images).
 - Advertises `SAMPLED_IMAGE` (fetch only, no linear filtering) for `R64_UINT` / `R64_SINT`.
-- Returns a Vulkan error instead of crashing when SPIR-V translation fails.
+- Keeps a 64-bit destination in the SPIR-V translator for 64-bit texel results (it widened a 32-bit result and lost the
+  upper half).
+
+Not included: `radv_shader_spirv_to_nir()` still does not handle a failed translation, so any other SPIR-V that Mesa
+rejects still crashes there instead of returning an error.
 
 ## Install
 
