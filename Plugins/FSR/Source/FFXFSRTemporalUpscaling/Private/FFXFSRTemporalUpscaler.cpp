@@ -937,6 +937,12 @@ void FFXFSRTemporalUpscaler::ImmediateCleanup() const
 	check(IsInRenderingThread());
 	FScopeLock Lock(&Mutex);
 
+	for (const TPair<uint32, FSRStateRef>& Held : HeldStates)
+	{
+		AvailableStates.Add(Held.Value);
+	}
+	HeldStates.Empty();
+
 	if (AvailableStates.Num() > 0)
 	{
 #if UE_VERSION_AT_LEAST(5, 5, 0)
@@ -1045,6 +1051,13 @@ void FFXFSRTemporalUpscaler::UpdateScreenPercentage()
 	float ResolutionFraction = GetResolutionFraction(CVarFSRQualityMode.GetValueOnGameThread());
 	static IConsoleVariable* ScreenPercentage = IConsoleManager::Get().FindConsoleVariable(TEXT("r.ScreenPercentage"));
 	ScreenPercentage->Set(ResolutionFraction * 100.0f);
+	// A value set with a higher priority (the console, a command-line or device-profile override) wins over this
+	// request and the quality mode then silently renders at that other resolution. Say so.
+	if (FMath::Abs(ScreenPercentage->GetFloat() - ResolutionFraction * 100.0f) > 0.05f)
+	{
+		UE_LOG(LogFSR, Warning, TEXT("FSR quality mode %d needs r.ScreenPercentage %.2f, but it stays %.2f (last set by %s, which outranks the plugin). The quality mode has no effect until that override is removed."),
+			CVarFSRQualityMode.GetValueOnGameThread(), ResolutionFraction * 100.0f, ScreenPercentage->GetFloat(), GetConsoleVariableSetByName(ScreenPercentage->GetFlags()));
+	}
 }
 
 void FFXFSRTemporalUpscaler::RestoreScreenPercentage()
@@ -1823,6 +1836,27 @@ void FFXFSRTemporalUpscaler::AddPasses(
 				}
 			}
 
+			// While the game is paused the engine keeps the view's previous history and drops the new one each frame,
+			// so a context made for a setting changed during the pause (bigger render size, other provider) was
+			// released at once, reused for one frame, disposed of and made again: a context every other frame, each
+			// with its own memory. The upscaler holds on to such a state itself until the engine stores histories again.
+			if (!HasValidContext)
+			{
+				FScopeLock Lock(&Mutex);
+				if (const FSRStateRef* Held = HeldStates.Find(View.ViewState->UniqueID))
+				{
+					ffxCreateContextDescUpscale const& HeldParams = (*Held)->Params;
+					if ((*Held)->LastUsedFrame != GFrameCounterRenderThread
+						&& HeldParams.maxRenderSize.width >= Params.maxRenderSize.width && HeldParams.maxRenderSize.height >= Params.maxRenderSize.height
+						&& HeldParams.maxUpscaleSize.width == Params.maxUpscaleSize.width && HeldParams.maxUpscaleSize.height == Params.maxUpscaleSize.height
+						&& HeldParams.flags == Params.flags && (*Held)->ProviderId == RequestedFSRProvider)
+					{
+						FSRState = *Held;
+						HasValidContext = true;
+					}
+				}
+			}
+
 			if (!HasValidContext)
 			{
 				FScopeLock Lock(&Mutex);
@@ -1863,6 +1897,25 @@ void FFXFSRTemporalUpscaler::AddPasses(
 				// For a new context, allocate the necessary scratch memory for the chosen backend
 				FSRState = new FFXFSRState(ApiAccessor);
 				bHistoryValid = false;
+			}
+
+			{
+				// Hold the state while the engine will not; hand a replaced one to the normal disposal (after the GPU is done with it).
+				FScopeLock Lock(&Mutex);
+				FSRStateRef Replaced;
+				if (CanWritePrevViewInfo)
+				{
+					HeldStates.RemoveAndCopyValue(View.ViewState->UniqueID, Replaced);
+				}
+				else
+				{
+					Replaced = HeldStates.FindRef(View.ViewState->UniqueID);
+					HeldStates.Add(View.ViewState->UniqueID, FSRState);
+				}
+				if (Replaced.IsValid() && Replaced != FSRState)
+				{
+					AvailableStates.Add(Replaced);
+				}
 			}
 
 			FSRState->LastUsedFrame = GFrameCounterRenderThread;
@@ -1935,6 +1988,7 @@ void FFXFSRTemporalUpscaler::AddPasses(
 		//---------------------------------------------------------------------------------------------------------------------------------------------------------------------
 		ffxDispatchDescUpscale FsrDispatchParams;
 		FMemory::Memzero(FsrDispatchParams);
+		FFXFrameGenerationView FrameGenerationView;
 		{
 			FsrDispatchParams.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
 
@@ -1951,6 +2005,21 @@ void FFXFSRTemporalUpscaler::AddPasses(
 #else
 			FsrDispatchParams.frameTimeDelta = View.Family->DeltaWorldTime * 1000.f;
 #endif
+			// Frame generation (when its swapchain is in place) is fed from this pass: it needs the camera as well.
+			{
+				const FVector Origin = View.ViewMatrices.GetViewOrigin();
+				const FVector Up = View.GetViewUp(), Right = View.GetViewRight(), Forward = View.GetViewDirection();
+				for (int32 Axis = 0; Axis < 3; ++Axis)
+				{
+					FrameGenerationView.CameraPosition[Axis] = float(Origin[Axis]);
+					FrameGenerationView.CameraUp[Axis] = float(Up[Axis]);
+					FrameGenerationView.CameraRight[Axis] = float(Right[Axis]);
+					FrameGenerationView.CameraForward[Axis] = float(Forward[Axis]);
+				}
+				FrameGenerationView.UpscaleFlags = FSRState->Params.flags;
+				FrameGenerationView.FinalWidth = uint32(FMath::Max(View.UnscaledViewRect.Width(), 0));
+				FrameGenerationView.FinalHeight = uint32(FMath::Max(View.UnscaledViewRect.Height(), 0));
+			}
 			FsrDispatchParams.jitterOffset.x = View.TemporalJitterPixels.X;
 			FsrDispatchParams.jitterOffset.y = View.TemporalJitterPixels.Y;
 			FsrDispatchParams.preExposure = View.PreExposure;
@@ -2105,7 +2174,7 @@ void FFXFSRTemporalUpscaler::AddPasses(
 		}
 		const ERDGPassFlags DispatchFlags = bComputeOnly ? ERDGPassFlags::Compute
 			: ERDGPassFlags::Compute | ERDGPassFlags::Raster | ERDGPassFlags::SkipRenderPass;
-		GraphBuilder.AddPass(RDG_EVENT_NAME("FidelityFX-FSR"), PassParameters, DispatchFlags, [ApiAccess, PassParameters, PrevCustomHistory, FsrDispatchParams, FSRState, HandoffMode, Generation = RenderSelectionGeneration](FRHICommandListImmediate& RHICmdList)
+		GraphBuilder.AddPass(RDG_EVENT_NAME("FidelityFX-FSR"), PassParameters, DispatchFlags, [ApiAccess, PassParameters, PrevCustomHistory, FsrDispatchParams, FrameGenerationView, FSRState, HandoffMode, Generation = RenderSelectionGeneration](FRHICommandListImmediate& RHICmdList)
 		{
 			//----------------------------------------------------------
 			// Organize Inputs (Part 2)
@@ -2201,7 +2270,7 @@ void FFXFSRTemporalUpscaler::AddPasses(
 				// Dispatch FSR
 				//   Push the FSR algorithm directly onto the underlying graphics APIs command list.
 				//-------------------------------------------------------------------------------------
-				RHICmdList.EnqueueLambda([FSRState, DispatchParams, ApiAccess, Texture, Fence, Generation,
+				RHICmdList.EnqueueLambda([FSRState, DispatchParams, FrameGenerationView, ApiAccess, Texture, Fence, Generation,
 					DeferredResources = MoveTemp(DeferredResources)](FRHICommandListImmediate& cmd) mutable
 				{
 					if (DeferredResources.IsSet())
@@ -2215,6 +2284,8 @@ void FFXFSRTemporalUpscaler::AddPasses(
 						UE_LOG(LogFSR, Fatal, TEXT("AMD FSR %s dispatch failed (FFX result %u)"),
 							*ApiAccess->GetProviders().Find(FSRState->ProviderId).Version, Code);
 					}
+					// Same command buffer, same depth and motion vectors: configure and prepare this frame for generation.
+					ApiAccess->PrepareFrameGeneration(DispatchParams, FrameGenerationView);
 					if (FSRState->ReportedSelection != Generation)
 					{
 						FSRState->ReportedSelection = Generation;

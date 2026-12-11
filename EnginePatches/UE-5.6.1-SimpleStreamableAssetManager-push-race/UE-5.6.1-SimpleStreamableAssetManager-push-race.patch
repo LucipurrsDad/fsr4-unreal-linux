@@ -1,0 +1,43 @@
+--- a/Engine/Source/Runtime/Engine/Public/Streaming/SimpleStreamableAssetManager.h
++++ b/Engine/Source/Runtime/Engine/Public/Streaming/SimpleStreamableAssetManager.h
+@@ -61,9 +61,17 @@
+ 
+ 	void Push(T&& In)
+ 	{
++		// ASSMAN patch (UE-5.6.1-SimpleStreamableAssetManager-push-race): announce this writer before it
++		// reads the shard pointer. ExtractShards waits for announced writers, so a shard is never handed
++		// to the consumer (and deleted) while a Push that already loaded its address still writes to it.
++		struct FWriterScope
++		{
++			FWriterScope() { ActiveWriters.fetch_add(1, std::memory_order_seq_cst); }
++			~FWriterScope() { ActiveWriters.fetch_sub(1, std::memory_order_seq_cst); }
++		} WriterScope;
+ 		while (true)
+ 		{
+-			FStorageShard* Storage = Shard.load(std::memory_order_acquire);
++			FStorageShard* Storage = Shard.load(std::memory_order_seq_cst);
+ 			if (Storage)
+ 			{
+ 				const uint32 StorageIndex = Storage->Reserve();
+@@ -99,8 +107,11 @@
+ 		uint32 Expected = 0;
+ 		while (!StorageAllocatorGuard.compare_exchange_strong(Expected, 1, std::memory_order_acq_rel)){ Expected =  0; }
+ 		Shards = MoveTemp(LockedStorage);
+-		FStorageShard* GrabbedStorage = Shard.exchange(nullptr);
++		FStorageShard* GrabbedStorage = Shard.exchange(nullptr, std::memory_order_seq_cst);
+ 		StorageAllocatorGuard.store(0, std::memory_order_release);
++		// ASSMAN patch: every writer that could still hold one of the extracted shards announced itself
++		// before the exchange above; writers arriving later only see the new (or no) shard.
++		while (ActiveWriters.load(std::memory_order_seq_cst) != 0) {}
+ 		if (GrabbedStorage)
+ 		{
+ 			GrabbedStorage->WaitForWrites();
+@@ -120,6 +131,8 @@
+ 	}
+ private:
+ 		
++	// Static so the class layout stays identical to the stock build (only the Engine module is rebuilt).
++	static inline std::atomic_uint32_t ActiveWriters = 0;
+ 	std::atomic_uint32_t StorageAllocatorGuard = 0;
+ 	std::atomic<FStorageShard*> Shard = nullptr;
+ 	TArray<FStorageShard*> LockedStorage;

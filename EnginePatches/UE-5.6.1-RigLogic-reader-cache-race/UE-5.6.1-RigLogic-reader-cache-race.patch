@@ -1,0 +1,142 @@
+--- a/Engine/Plugins/Animation/RigLogic/Source/RigLogicLib/RigLogicLib.Build.cs
++++ b/Engine/Plugins/Animation/RigLogic/Source/RigLogicLib/RigLogicLib.Build.cs
+@@ -7,6 +7,7 @@
+ 		public RigLogicLib(ReadOnlyTargetRules Target) : base(Target)
+ 		{
+ 			IWYUSupport = IWYUSupport.None;
++			bUsePrecompiled = false; // Installed build: compile RigLogicLib from the patched source (ASSMAN patch UE-5.6.1-RigLogic-reader-cache-race).
+ 
+ 			PublicDependencyModuleNames.AddRange(
+ 				new string[]
+--- a/Engine/Plugins/Animation/RigLogic/Source/RigLogicLib/Private/dna/DenormalizedData.h
++++ b/Engine/Plugins/Animation/RigLogic/Source/RigLogicLib/Private/dna/DenormalizedData.h
+@@ -10,8 +10,10 @@
+     #pragma warning(push)
+     #pragma warning(disable : 4365 4987)
+ #endif
++#include <atomic>
+ #include <cassert>
+ #include <cstdint>
++#include <mutex>
+ #include <cmath>
+ #include <limits>
+ #ifdef _MSC_VER
+@@ -29,6 +31,38 @@
+     Matrix<std::uint16_t> rbfBlendShapeChannelOutputIndices;
+     Matrix<std::uint16_t> rbfAnimatedMapOutputIndices;
+ 
++    // ASSMAN patch (UE-5.6.1-RigLogic-reader-cache-race): these tables are filled the first time a const getter of
++    // the reader asks for them. One reader is shared by every character with the same face, and their rigs initialize
++    // on animation worker threads: a second thread saw a table as "present" while the first was still filling it
++    // (the populate functions set the LOD count first) and read garbage sizes from it
++    // ("Assertion failed: ArrayNum >= 0" in FRigUnit_RigLogic_Data::MapMorphTargets). The first fill now happens
++    // under a lock, and "present" is published only once the table is complete.
++    std::recursive_mutex populateMutex;
++    std::atomic<bool> jointVariableAttributeIndicesReady{false};
++    std::atomic<bool> meshBlendShapeMappingIndicesReady{false};
++    std::atomic<bool> rbfPoseJointOutputIndicesReady{false};
++    std::atomic<bool> rbfPoseJointOutputValuesReady{false};
++    std::atomic<bool> rbfBlendShapeChannelOutputIndicesReady{false};
++    std::atomic<bool> rbfAnimatedMapOutputIndicesReady{false};
++
++    // Runs populate() once, under the lock. filled() says whether the table now holds data: as before the patch an
++    // empty result is not remembered, so a reader whose data arrives later is asked again.
++    template<class TPopulate, class TFilled>
++    void ensurePopulated(std::atomic<bool>& ready, TPopulate&& populate, TFilled&& filled) {
++        if (ready.load(std::memory_order_acquire)) {
++            return;
++        }
++        std::lock_guard<std::recursive_mutex> lock{populateMutex};
++        if (!ready.load(std::memory_order_relaxed)) {
++            if (!filled()) {
++                populate();
++            }
++            if (filled()) {
++                ready.store(true, std::memory_order_release);
++            }
++        }
++    }
++
+     explicit DenormalizedData(MemoryResource* memRes) :
+         jointVariableAttributeIndices{memRes},
+         meshBlendShapeMappingIndices{memRes},
+--- a/Engine/Plugins/Animation/RigLogic/Source/RigLogicLib/Private/dna/ReaderImpl.h
++++ b/Engine/Plugins/Animation/RigLogic/Source/RigLogicLib/Private/dna/ReaderImpl.h
+@@ -479,9 +479,9 @@
+ template<class TReaderBase>
+ inline ConstArrayView<std::uint16_t> ReaderImpl<TReaderBase>::getMeshBlendShapeChannelMappingIndicesForLOD(std::uint16_t lod)
+ const {
+-    if (cache.meshBlendShapeMappingIndices.getLODCount() == static_cast<std::uint16_t>(0)) {
+-        cache.populateMeshBlendShapeMappingIndices(this);
+-    }
++    cache.ensurePopulated(cache.meshBlendShapeMappingIndicesReady,
++                          [this]() { cache.populateMeshBlendShapeMappingIndices(this); },
++                          [this]() { return cache.meshBlendShapeMappingIndices.getLODCount() != static_cast<std::uint16_t>(0); });
+     return cache.meshBlendShapeMappingIndices.getIndices(lod);
+ }
+ 
+@@ -610,9 +610,9 @@
+ 
+ template<class TReaderBase>
+ inline ConstArrayView<std::uint16_t> ReaderImpl<TReaderBase>::getJointVariableAttributeIndices(std::uint16_t lod) const {
+-    if (cache.jointVariableAttributeIndices.getLODCount() == static_cast<std::uint16_t>(0)) {
+-        cache.populateJointVariableAttributeIndices(this);
+-    }
++    cache.ensurePopulated(cache.jointVariableAttributeIndicesReady,
++                          [this]() { cache.populateJointVariableAttributeIndices(this); },
++                          [this]() { return cache.jointVariableAttributeIndices.getLODCount() != static_cast<std::uint16_t>(0); });
+     return cache.jointVariableAttributeIndices.getIndices(lod);
+ }
+ 
+@@ -1187,9 +1187,9 @@
+ inline ConstArrayView<std::uint16_t> ReaderImpl<TReaderBase>::getRBFPoseJointOutputIndices(std::uint16_t poseIndex) const {
+     const auto& poses = dna.rbfBehavior.poses;
+     if (poseIndex < poses.size()) {
+-        if (cache.rbfPoseJointOutputIndices.size() == 0) {
+-            cache.populateRBFPoseJointOutputIndices(this);
+-        }
++        cache.ensurePopulated(cache.rbfPoseJointOutputIndicesReady,
++                              [this]() { cache.populateRBFPoseJointOutputIndices(this); },
++                              [this]() { return cache.rbfPoseJointOutputIndices.size() != 0; });
+         return cache.rbfPoseJointOutputIndices[poseIndex];
+     }
+     return {};
+@@ -1200,9 +1200,9 @@
+ const {
+     const auto& poses = dna.rbfBehavior.poses;
+     if (poseIndex < poses.size()) {
+-        if (cache.rbfBlendShapeChannelOutputIndices.size() == 0) {
+-            cache.populateRBFBlendShapeOutputIndices(this);
+-        }
++        cache.ensurePopulated(cache.rbfBlendShapeChannelOutputIndicesReady,
++                              [this]() { cache.populateRBFBlendShapeOutputIndices(this); },
++                              [this]() { return cache.rbfBlendShapeChannelOutputIndices.size() != 0; });
+         return cache.rbfBlendShapeChannelOutputIndices[poseIndex];
+     }
+     return {};
+@@ -1213,9 +1213,9 @@
+ const {
+     const auto& poses = dna.rbfBehavior.poses;
+     if (poseIndex < poses.size()) {
+-        if (cache.rbfAnimatedMapOutputIndices.size() == 0) {
+-            cache.populateRBFAnimatedMapOutputIndices(this);
+-        }
++        cache.ensurePopulated(cache.rbfAnimatedMapOutputIndicesReady,
++                              [this]() { cache.populateRBFAnimatedMapOutputIndices(this); },
++                              [this]() { return cache.rbfAnimatedMapOutputIndices.size() != 0; });
+         return cache.rbfAnimatedMapOutputIndices[poseIndex];
+     }
+     return {};
+@@ -1225,9 +1225,9 @@
+ inline ConstArrayView<float> ReaderImpl<TReaderBase>::getRBFPoseJointOutputValues(std::uint16_t poseIndex) const {
+     const auto& poses = dna.rbfBehavior.poses;
+     if (poseIndex < poses.size()) {
+-        if (cache.rbfPoseJointOutputValues.size() == 0) {
+-            cache.populateRBFPoseJointOutputValues(this);
+-        }
++        cache.ensurePopulated(cache.rbfPoseJointOutputValuesReady,
++                              [this]() { cache.populateRBFPoseJointOutputValues(this); },
++                              [this]() { return cache.rbfPoseJointOutputValues.size() != 0; });
+         return cache.rbfPoseJointOutputValues[poseIndex];
+     }
+     return {};

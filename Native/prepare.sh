@@ -47,4 +47,8 @@ cp -- "$build/bridge/libffx_vk_linux.so" "$build/features/libffx_fsr4_features.s
     "$root/Native/VkLayer_FFX_fsr4_features.json" "$runtime/"
 if [[ ! "$sdk" -ef "$runtime" ]]; then
     cp -- "$sdk/amd_fidelityfx_loader_vk.dll" "$sdk/amd_fidelityfx_upscaler_vk.dll" "$runtime/"
+    # frame generation (FSR 3.1.6 and FSR 4.0.2 ML live in the same signed DLL); optional
+    if [[ -f "$sdk/amd_fidelityfx_framegeneration_vk.dll" ]]; then
+        cp -- "$sdk/amd_fidelityfx_framegeneration_vk.dll" "$runtime/"
+    fi
 fi

@@ -35,6 +35,12 @@
 			"PlatformAllowList": ["Linux", "Win64"]
 		},
 		{
+			"Name": "FFXFrameGeneration",
+			"Type": "Runtime",
+			"LoadingPhase": "PostSplashScreen",
+			"PlatformAllowList": [ "Linux" ]
+		},
+		{
 			"Name": "FFXD3D12Backend",
 			"Type": "Runtime",
 			"LoadingPhase": "PostSplashScreen",

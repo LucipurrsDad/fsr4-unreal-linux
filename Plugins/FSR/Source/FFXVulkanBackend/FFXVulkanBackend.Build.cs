@@ -12,6 +12,7 @@ public class FFXVulkanBackend : ModuleRules
 			"Core", "Projects", "RenderCore", "RHI", "VulkanRHI", "FFXShared", "FFXFSRApi"
 		});
 		AddEngineThirdPartyPrivateStaticDependencies(Target, "Vulkan");
+		PrivateIncludePaths.Add(Path.Combine(ModuleDirectory, "../fidelityfx-sdk/Kits/FidelityFX/framegeneration/include"));
 		foreach (string Notice in new[] { "LICENSE.txt", "ffx-vk-linux.LICENSE", "THIRD-PARTY-NOTICES.md", "AMD-SDK-3RDPARTY.md", "SDK-SHA256SUMS" })
 		{
 			RuntimeDependencies.Add(Path.Combine(PluginDirectory, Notice), StagedFileType.NonUFS);
@@ -25,7 +26,7 @@ public class FFXVulkanBackend : ModuleRules
 			foreach (string Name in new[]
 			{
 				"libffx_vk_linux.so", "libffx_fsr4_features.so", "VkLayer_FFX_fsr4_features.json",
-				"amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll"
+				"amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_framegeneration_vk.dll"
 			})
 			{
 				string PathInPlugin = Path.Combine(PluginDirectory, "Binaries", "ThirdParty", "Linux", Name);

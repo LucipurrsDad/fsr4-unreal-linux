@@ -268,6 +268,9 @@ private:
 	bool bDynamicResolutionEnabled = false; // Render thread
 	mutable FCriticalSection Mutex;
 	mutable TSet<FSRStateRef> AvailableStates;
+	// The state of each view whose history the engine does not store this frame (game paused, temporal histories
+	// frozen), by view state ID. Without it nothing keeps a context made during a pause, and one is made per frame.
+	mutable TMap<uint32, FSRStateRef> HeldStates;
 	class IFFXSharedBackend* ApiAccessor;
 	mutable class FRDGBuilder* CurrentGraphBuilder;
 	mutable const IScreenSpaceDenoiser* WrappedDenoiser;

@@ -10,7 +10,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 ue=$(realpath -e -- "$1")
 plugin="$root/Plugins/FSR"
 output="$root/artifacts"
-name=FSR-4.1.2-unified.1-UE5.6.1-Linux-x86_64
+name=FSR-4.1.2-unified.3-UE5.6.1-Linux-x86_64
 
 check_runtime() (
     local packaged_plugin=$1
@@ -30,7 +30,7 @@ staging=$(mktemp -d "$output/.plugin.XXXXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 
 "$ue/Engine/Build/BatchFiles/RunUAT.sh" BuildPlugin -plugin="$plugin/FSR.uplugin" \
-    -package="$staging/FSR" -targetplatforms=Linux -unattended -noP4
+    -package="$staging/FSR" -targetplatforms=Linux -unattended -noP4 -WaitForUATMutex
 check_runtime "$staging/FSR"
 
 python3 - "$staging" "$name" <<'PYTHON'

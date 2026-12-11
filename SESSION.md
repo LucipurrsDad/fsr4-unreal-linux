@@ -1,3 +1,32 @@
+# Session — 2026-12-11 — Repository brought up to the production state
+
+- **Build stage:** the repository's plugin tree is byte-identical to the plugin in production (the user's UE 5.6.1 game), including the frame generation module and `amd_fidelityfx_framegeneration_vk.dll` (hash matches `SDK-SHA256SUMS`). The bridge patch equals the `linux-frame-generation` fork head. Nothing was rebuilt.
+- **Published:** frame generation (both models), the five engine patches that were only local (swapchain image count, RT geometry swap, streamable asset push race, RigLogic reader race, PSO precaching in editor), the RADV r64 sampled image patch (`DriverPatches/`), the secondary-state repro test source.
+- **README:** current state; frame generation section (modes, startup, status, how it works, tests, limits); native Wayland and HDR10 (SDL dynamic API hand-over to sdl2-compat for the xdg_positioner crash, KDE virtual keyboard must be off, HDR10 only on native Wayland, how UE 5.6.1 is switched to PQ, VSync on Wayland); engine fix table; driver fix. Changelog and third-party notices updated.
+- **Found while writing:** Automatic frame generation picks ML on any RDNA 4 device and does not detect the RADV fix, so on stock Mesa modes 1 and 4 crash the driver; documented (use mode 3). A capability check is a possible plugin fix.
+- **Next:** new release archive with frame generation (the published `v4.1.2-linux` predates it); HUD-less input for frame generation; packaged-build frame generation test.
+
+# Session — 2026-12-04 — Linux viewport policy candidate
+
+- **December 5 follow-up:** ASSMAN's matched 2° sweeps found no stale 20° span in the HDR game render target or in the offscreen level editor's Slate output, including right-button mouse-look and a hardware-RT repeat. The receipt paths and coverage are in `VULKAN_RENDERING.md`. Desktop scanout and the reported stale-view call remain unverified.
+- **Cooked hardware-RT follow-up:** Two cooked City runs crashed during Vulkan acceleration-structure retirement. The symbolized stack points to `FVulkanRayTracingGeometry::ReleaseBindlessHandles()` from a null-device deletion proxy created by `FVulkanDynamicRHI::RHIReplaceResources`. The private repair transfers the handle, buffer and owning descriptors with a valid device. The relinked City round trip passed with hardware RT and FSR 4.1.2. The private `CookedRTRepair.rWcR0f/UE-5.6.1-Vulkan-RT-streamout.patch` passed a no-fuzz dry run against the installed 5.6.1 source.
+
+- **Build stage:** Built the `4.1.2-unified.3` Linux plugin ZIP and checked its integrity. Independent extraction in standalone `-game` and the relinked cooked fixture each passed all five provider requests with and without FP8. Archive: `artifacts/FSR-4.1.2-unified.3-UE5.6.1-Linux-x86_64.zip`; standalone receipts: `artifacts/ExtractedUnified3.rir2KY/`.
+- **Viewport policy:** Ordinary level and material preview views stayed outside FSR by default. Experimental level FSR and mixed material preview rendering worked. Big City passed three PIE cycles per run in SDR offscreen and private Wayland, covering selected and new-window PIE, explicit 4.1.2/3.1.6 and Automatic. View states and first dispatch resets were distinct. The logged editor poses matched submitted views; image freshness and the reported rubberbanding cause are unresolved.
+- **Regression and performance:** Repeated validation-off three-way City benchmark could not isolate a cost because of between-block drift. The supplemental FSR-disabled native-secondary fixture passed readback on both stock and patched, so the matched City corruption and validation results remain the differentiating repro. Updated `VULKAN_RENDERING.md` and the local Epic draft.
+- **Editor images:** At 16 matched poses after warming Big City, FSR readbacks each best matched the corresponding TSR and TAAU pose. The stepped readback did not reproduce the continuous-navigation symptom.
+- **Hardware Lumen and editor cadence:** The expanded Big City GPU profile confirms hardware screen-probe and reflection dispatches. Six warmed continuous editor pans had zero backward camera steps and overlapping native/FSR Wayland buffer-submission cadence. Compositor image ordering and the user's desktop symptom remain unresolved. Evidence: `Saved/FactionRebuild/FSRViewportPolicy_hdr_rt.X4DstJ` in the ASSMAN project.
+- **Four-pane and asset previews:** Two perspective level view states stayed native by default and used FSR only with the experimental flag. Both coexisted with native skeletal mesh and animation previews (`Saved/FactionRebuild/FSRPreviewViews.2AvbFg`).
+- **Next:** Complete compositor-side observation and live Mutable streaming before production rollout.
+
+# Earlier session — 2026-12-04 — Vulkan secondary command state
+
+- **Build stage:** UE 5.6.1 VulkanRHI rebuilt in an isolated engine tree. The bundled source patch invalidates cached primary graphics state after `vkCmdExecuteCommands`; the stock engine install remains the comparison baseline. Plugin version `4.1.2-unified.2` includes the patch and changelog.
+- **Verified:** The stock City Sample fixture went from 99.66% bad RGB samples to 0% with both exact providers. Modern validation no longer reports viewport/scissor VUIDs `07831`/`07832` with 3.1.6. `r.ParallelShadows=0` alone did not repair the stock scene or the two failing HDR10 Big City angles. The patch passed all eight City angles with VSM and parallel RDG/RHI. [`VULKAN_RENDERING.md`](VULKAN_RENDERING.md) records the method, samples and upstream comparisons.
+- **Cooked:** Rebuilt and relinked `FsrVulkanTest` against the patched RHI, then ran its cooked content with both GPU feature configurations. All five provider transitions matched in each run, including explicit ML rejection and Automatic compute selection without FP8. Evidence: `artifacts/cooked-vulkan-rhi.uEktUd/`.
+- **Additional coverage:** Source-patched stock tests passed translucent tint, modulation, half-resolution depth-based translucency, DOF/post-process material, spawn, mesh replacement, despawn, reset on camera cut, and moving-camera dispatch. The 1080p HDR benchmark records wall and GPU percentiles, RSS and per-process VRAM. Background cook load and residence drift limit performance comparisons.
+- **Next:** Finish the Linux plugin archive, full patched provider matrix, and live gameplay checks before production rollout.
+
 # Session — 2026-11-28
 
 ## Unified FSR upscaling

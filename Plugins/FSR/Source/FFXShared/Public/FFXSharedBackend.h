@@ -102,6 +102,22 @@ struct FFXSHARED_API FFXUpscaleApi
 	decltype(&::ffxDispatch) Dispatch = nullptr;
 };
 
+// What frame generation needs from the view besides the upscaler's own dispatch description.
+struct FFXFrameGenerationView
+{
+	float CameraPosition[3] = {0.f, 0.f, 0.f};
+	float CameraUp[3] = {0.f, 0.f, 1.f};
+	float CameraRight[3] = {0.f, 1.f, 0.f};
+	float CameraForward[3] = {1.f, 0.f, 0.f};
+	uint32 UpscaleFlags = 0;	// the FFX_UPSCALE_ENABLE_* flags the upscaler context was created with
+	// Size the view has in the window once everything after the upscaler has run. Larger than the upscaler's output
+	// when the engine stretches the finished picture (r.SecondaryScreenPercentage.GameViewport below 100): the view
+	// still fills the window then, and frame generation, which works on the window's image, applies. 0 = not given.
+	uint32 FinalWidth = 0;
+	uint32 FinalHeight = 0;
+};
+struct ffxDispatchDescUpscale;
+
 class IFFXSharedBackend
 {
 public:
@@ -116,6 +132,10 @@ public:
 	virtual ffxReturnCode_t ffxDispatch(ffxContext* context, const ffxDispatchDescHeader* desc, const FGPUFenceRHIRef& CompletionFence) = 0;
 
 	virtual bool Init(FString& OutError) = 0;
+	// Frame generation (Vulkan on Linux; a no-op elsewhere). InstallFrameGeneration runs once after the RHI exists
+	// and before the game's swapchain; PrepareFrameGeneration runs on the RHI thread after each upscale dispatch.
+	virtual void InstallFrameGeneration() {}
+	virtual void PrepareFrameGeneration(const ffxDispatchDescUpscale& Upscale, const FFXFrameGenerationView& View) {}
 	virtual FfxApiResource GetNativeResource(FRHITexture* Texture, FfxApiResourceState State) = 0;
 	virtual FfxCommandList GetNativeCommandBuffer(FRHICommandListImmediate& RHICmdList, FRHITexture* Texture) = 0;
 	virtual void Flush(FRHITexture* Tex, FRHICommandListImmediate& RHICmdList) = 0;

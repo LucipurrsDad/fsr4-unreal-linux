@@ -1,0 +1,152 @@
+--- a/Engine/Source/Runtime/RHI/Private/PipelineStateCache.cpp
++++ b/Engine/Source/Runtime/RHI/Private/PipelineStateCache.cpp
+@@ -194,6 +194,39 @@
+ 	ECVF_Default
+ );
+ 
++// ASSMAN engine patch (UE-5.6.1-PSOPrecaching-in-editor): stock UE compiles precaching out of editor builds.
++// Read once at startup (ini / command line); 0 keeps the stock editor behaviour.
++int32 GPSOPrecachingInEditor = 0;
++static FAutoConsoleVariableRef CVarPSOPrecachingInEditor(
++	TEXT("r.PSOPrecaching.Editor"),
++	GPSOPrecachingInEditor,
++	TEXT("Editor builds only. 0: PSO precaching is disabled in the editor, PIE and -game (stock behaviour, default)\n")
++	TEXT("1: r.PSOPrecaching also applies to editor builds\n"),
++	ECVF_ReadOnly
++);
++
++// ASSMAN engine patch: a pipeline the renderer asks about that was never precached is requested on the spot and
++// reported as Active (still compiling). With r.SkipDrawOnPSOPrecaching=1 the renderer then skips that draw until the
++// background compile is done instead of creating the pipeline synchronously and stalling the frame.
++int32 GPSOPrecacheRequestOnMiss = 0;
++static FAutoConsoleVariableRef CVarPSOPrecacheRequestOnMiss(
++	TEXT("r.PSOPrecaching.RequestOnMiss"),
++	GPSOPrecacheRequestOnMiss,
++	TEXT("0: a PSO that was not precached is created when first drawn, blocking the frame (stock behaviour, default)\n")
++	TEXT("1: CheckPipelineStateInCache starts a background precache for a missed PSO and reports it as Active.\n")
++	TEXT("   Use with r.SkipDrawOnPSOPrecaching=1: the draw is skipped until the PSO is ready\n"),
++	ECVF_RenderThreadSafe
++);
++std::atomic<uint64> GPSOPrecacheRequestedOnMiss{0};
++static FAutoConsoleCommand CmdPSOPrecacheRequestOnMissStats(
++	TEXT("r.PSOPrecaching.RequestOnMiss.Stats"),
++	TEXT("Log how many PSOs were requested on a miss since startup."),
++	FConsoleCommandDelegate::CreateLambda([]()
++	{
++		UE_LOG(LogRHI, Display, TEXT("PSO precache requests on miss: %llu"), GPSOPrecacheRequestedOnMiss.load());
++	})
++);
++
+ int32 GPSOWaitForHighPriorityRequestsOnly = 0;
+ static FAutoConsoleVariableRef CVarPSOWaitForHighPriorityRequestsOnly(
+ 	TEXT("r.PSOPrecaching.WaitForHighPriorityRequestsOnly"),
+@@ -336,6 +369,7 @@
+ 	GPSOPrecacheKeepInMemoryUntilUsed,
+ 	TEXT("If enabled and if the underlying GPU vendor is NVIDIA, precached PSOs will be kept in memory instead of being deleted immediately after creation, and will only be deleted once they are actually used for rendering.\n")
+ 	TEXT("This can speed up the re-creation of precached PSOs for NVIDIA drivers and avoid small hitches, at the cost of memory.\n")
++	TEXT("2 (ASSMAN engine patch): the same for any GPU vendor.\n")
+ 	TEXT("It's recommended to set r.PSOPrecache.KeepInMemoryGraphicsMaxNum and r.PSOPrecache.KeepInMemoryComputeMaxNum to a non-zero value to ensure the number of in-memory PSOs is bounded."),
+ 	ECVF_ReadOnly);
+ 
+@@ -357,7 +391,9 @@
+ 
+ bool ShouldKeepPrecachedPSOsInMemory()
+ {
+-	return GPSOPrecacheKeepInMemoryUntilUsed && IsRHIDeviceNVIDIA();
++	// ASSMAN engine patch: 2 = any GPU vendor. On RADV re-creating a precached PSO from the driver cache at first use
++	// measured 27-66 ms; keeping the precached object makes first use a lookup.
++	return GPSOPrecacheKeepInMemoryUntilUsed && (IsRHIDeviceNVIDIA() || GPSOPrecacheKeepInMemoryUntilUsed >= 2);
+ }
+ 
+ const TCHAR* LexToString(EPSOPrecacheResult Result)
+@@ -3419,7 +3455,9 @@
+ 
+ 	if (bWasFound == false)
+ 	{		
+-		EPSOPrecacheResult PSOPrecacheResult = CheckPipelineStateInCache(ComputeShader);
++		// (plain lookup: this is the creation path itself, not a "may I skip this draw" query)
++		EPSOPrecacheResult PSOPrecacheResult = (IsPSOPrecachingEnabled() && ComputeShader != nullptr)
++			? GPrecacheComputePipelineCache->GetPrecachingState(FPrecacheComputeInitializer(ComputeShader, nullptr)) : EPSOPrecacheResult::Unknown;
+ 
+ 		bool bWasPSOPrecached = PSOPrecacheResult == EPSOPrecacheResult::Active || PSOPrecacheResult == EPSOPrecacheResult::Complete;
+ 		
+@@ -3976,7 +4014,8 @@
+ 		{
+ 			FGraphicsPipelineStateInitializer PSOPrecacheInitializer = Initializer;
+ 			PSOPrecacheInitializer.StatePrecachePSOHash = RHIComputeStatePrecachePSOHash(PSOPrecacheInitializer);
+-			PSOPrecacheResult = CheckPipelineStateInCache(PSOPrecacheInitializer);
++			// (plain lookup: this is the creation path itself, not a "may I skip this draw" query)
++			PSOPrecacheResult = GPrecacheGraphicsPipelineCache->GetPrecachingState(PSOPrecacheInitializer);
+ 		}
+ 
+ 		bool DoAsyncCompile = IsAsyncCompilationAllowed(RHICmdList, Initializer.bFromPSOFileCache);
+@@ -4128,7 +4167,8 @@
+ {	
+ #if WITH_EDITOR
+ 	// Disables in the editor for now by default untill more testing is done - still WIP
+-	return false;
++	// ASSMAN engine patch: opt in with r.PSOPrecaching.Editor=1
++	return GPSOPrecachingInEditor != 0 && GPSOPrecaching != 0 && GRHISupportsPSOPrecaching;
+ #else
+ 	return GPSOPrecaching != 0 && GRHISupportsPSOPrecaching;
+ #endif // WITH_EDITOR
+@@ -4246,7 +4286,31 @@
+ 		return EPSOPrecacheResult::Unknown;
+ 	}
+ 
+-	return GPrecacheGraphicsPipelineCache->GetPrecachingState(PipelineStateInitializer);
++	EPSOPrecacheResult Result = GPrecacheGraphicsPipelineCache->GetPrecachingState(PipelineStateInitializer);
++	if (Result == EPSOPrecacheResult::Missed && GPSOPrecacheRequestOnMiss != 0)
++	{
++		// Already created by the renderer itself (e.g. before this switch was on): nothing to wait for.
++		FGraphicsPipelineState* Existing = nullptr;
++		if (GGraphicsPipelineCache.Find(PipelineStateInitializer, Existing) && Existing != nullptr)
++		{
++			return Existing->IsComplete() ? EPSOPrecacheResult::Complete : EPSOPrecacheResult::Active;
++		}
++		FGraphicsPipelineStateInitializer Request = PipelineStateInitializer;
++		if (Request.StatePrecachePSOHash == 0)
++		{
++			Request.StatePrecachePSOHash = RHIComputeStatePrecachePSOHash(Request);
++		}
++		if (GPrecacheGraphicsPipelineCache->PrecacheGraphicsPipelineState(Request).IsValid())
++		{
++			GPSOPrecacheRequestedOnMiss.fetch_add(1, std::memory_order_relaxed);
++			Result = GPrecacheGraphicsPipelineCache->GetPrecachingState(Request);
++			if (Result == EPSOPrecacheResult::Missed || Result == EPSOPrecacheResult::Unknown)
++			{
++				Result = EPSOPrecacheResult::Active;
++			}
++		}
++	}
++	return Result;
+ }
+ 
+ EPSOPrecacheResult PipelineStateCache::CheckPipelineStateInCache(FRHIComputeShader* ComputeShader)
+@@ -4256,7 +4320,25 @@
+ 		return EPSOPrecacheResult::Unknown;
+ 	}
+ 
+-	return GPrecacheComputePipelineCache->GetPrecachingState(FPrecacheComputeInitializer(ComputeShader, nullptr));
++	EPSOPrecacheResult Result = GPrecacheComputePipelineCache->GetPrecachingState(FPrecacheComputeInitializer(ComputeShader, nullptr));
++	if (Result == EPSOPrecacheResult::Missed && GPSOPrecacheRequestOnMiss != 0)
++	{
++		FComputePipelineState* Existing = nullptr;
++		if (GComputePipelineCache.Find(ComputeShader, Existing) && Existing != nullptr)
++		{
++			return Existing->IsComplete() ? EPSOPrecacheResult::Complete : EPSOPrecacheResult::Active;
++		}
++		if (GPrecacheComputePipelineCache->PrecacheComputePipelineState(ComputeShader, nullptr, /*bForcePrecache*/ true).IsValid())
++		{
++			GPSOPrecacheRequestedOnMiss.fetch_add(1, std::memory_order_relaxed);
++			Result = GPrecacheComputePipelineCache->GetPrecachingState(FPrecacheComputeInitializer(ComputeShader, nullptr));
++			if (Result == EPSOPrecacheResult::Missed || Result == EPSOPrecacheResult::Unknown)
++			{
++				Result = EPSOPrecacheResult::Active;
++			}
++		}
++	}
++	return Result;
+ }
+ 
+ bool PipelineStateCache::IsPrecaching(const FPSOPrecacheRequestID& PSOPrecacheRequestID)

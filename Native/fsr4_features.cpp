@@ -21,6 +21,10 @@ struct InstanceDispatch {
 struct DeviceDispatch {
     PFN_vkGetDeviceProcAddr next;
     bool fp8;
+    // Queues created for AMD's frame generation swapchain and used by nothing else (count 0: none).
+    uint32_t frameGenFamily = 0;
+    uint32_t frameGenFirst = 0;
+    uint32_t frameGenCount = 0;
 };
 
 std::mutex dispatchMutex;
@@ -160,6 +164,41 @@ VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical, const VkDeviceCreate
         }
         return result;
     }
+    // Frame generation: AMD's swapchain presents, composes and acquires from its own threads, on queues the engine
+    // does not use. Unreal only creates the queue families it uses itself (on RADV: the one graphics queue), so
+    // UE_FSR_FRAME_GENERATION_QUEUES=1 adds three queues of a compute family the engine left out.
+    VkDeviceCreateInfo withQueues = *info;
+    std::vector<VkDeviceQueueCreateInfo> queueInfos;
+    static const float queuePriorities[3] = {1.f, 1.f, 1.f};
+    DeviceDispatch frameGen{};
+    const char* wantQueues = std::getenv("UE_FSR_FRAME_GENERATION_QUEUES");
+    if (wantQueues && wantQueues[0] == '1') {
+        auto familyProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+            next(dispatch.instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+        uint32_t familyCount = 0;
+        familyProperties(physical, &familyCount, nullptr);
+        std::vector<VkQueueFamilyProperties> families(familyCount);
+        familyProperties(physical, &familyCount, families.data());
+        queueInfos.assign(info->pQueueCreateInfos, info->pQueueCreateInfos + info->queueCreateInfoCount);
+        for (uint32_t family = 0; family < familyCount && !frameGen.frameGenCount; ++family) {
+            const bool used = std::any_of(queueInfos.begin(), queueInfos.end(), [&](const auto& q) { return q.queueFamilyIndex == family; });
+            if (used || !(families[family].queueFlags & VK_QUEUE_COMPUTE_BIT) || families[family].queueCount < 3) continue;
+            VkDeviceQueueCreateInfo extra{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+            extra.queueFamilyIndex = family;
+            extra.queueCount = 3;
+            extra.pQueuePriorities = queuePriorities;
+            queueInfos.push_back(extra);
+            frameGen.frameGenFamily = family;
+            frameGen.frameGenCount = 3;
+        }
+        if (frameGen.frameGenCount) {
+            withQueues.queueCreateInfoCount = static_cast<uint32_t>(queueInfos.size());
+            withQueues.pQueueCreateInfos = queueInfos.data();
+            info = &withQueues;
+        }
+        std::fprintf(stderr, "FSR frame generation queues: %s\n", frameGen.frameGenCount ? "3 queues of an unused compute family added"
+            : "no unused compute family with 3 queues on this GPU");
+    }
     auto properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(next(dispatch.instance, "vkGetPhysicalDeviceProperties"));
     VkPhysicalDeviceProperties gpu{};
     properties(physical, &gpu);
@@ -227,12 +266,21 @@ VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical, const VkDeviceCreate
 
     chain.createInfo.enabledExtensionCount = static_cast<uint32_t>(chain.extensions.size());
     chain.createInfo.ppEnabledExtensionNames = chain.extensions.data();
-    const VkResult result = create(physical, chain.ready ? &chain.createInfo : info, allocator, device);
+    VkResult result = create(physical, chain.ready ? &chain.createInfo : info, allocator, device);
+    if (result != VK_SUCCESS && frameGen.frameGenCount) {
+        // never let the extra queues cost the game its device
+        std::fprintf(stderr, "FSR frame generation queues: device creation failed with them (%d), retrying without\n", result);
+        frameGen = DeviceDispatch{};
+        chain.createInfo.queueCreateInfoCount = withQueues.queueCreateInfoCount = static_cast<uint32_t>(queueInfos.size() - 1);
+        result = create(physical, chain.ready ? &chain.createInfo : &withQueues, allocator, device);
+    }
     std::fprintf(stderr, "FSR 4.1.2 Vulkan features %s for %s (vkCreateDevice=%d)\n",
         chain.ready && result == VK_SUCCESS ? "enabled" : "not enabled", gpu.deviceName, result);
     if (result == VK_SUCCESS) {
         std::lock_guard lock(dispatchMutex);
-        devices.emplace(*device, DeviceDispatch{nextDevice, chain.ready});
+        frameGen.next = nextDevice;
+        frameGen.fp8 = chain.ready;
+        devices.emplace(*device, frameGen);
     }
     return result;
 }
@@ -284,6 +332,13 @@ vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* info) {
     return VK_SUCCESS;
 }
 
+// The queues added for frame generation: family, first index, count (0 when none were added). Returns count.
+extern "C" __attribute__((visibility("default"))) uint32_t ffxvkFrameGenerationQueues(VkDevice device, uint32_t* family, uint32_t* first) {
+    const auto dispatch = getDevice(device);
+    if (family) *family = dispatch.frameGenFamily;
+    if (first) *first = dispatch.frameGenFirst;
+    return dispatch.frameGenCount;
+}
 extern "C" __attribute__((visibility("default"))) bool ffxvkFp8Enabled(VkDevice device) {
     return getDevice(device).fp8;
 }

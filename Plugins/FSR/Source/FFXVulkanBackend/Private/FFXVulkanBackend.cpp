@@ -1,4 +1,5 @@
 #include "FFXSharedBackend.h"
+#include "FFXVulkanFrameGeneration.h"
 #include "FFXFSR.h"
 #include "HAL/PlatformProcess.h"
 #include "HAL/FileManager.h"
@@ -19,6 +20,10 @@ DEFINE_LOG_CATEGORY_STATIC(LogFSRVulkan, Log, All);
 
 namespace
 {
+TAutoConsoleVariable<int32> DispatchTimerInterval(TEXT("r.FidelityFX.FSR.DispatchTimerInterval"), 0,
+	TEXT("Measure the GPU duration of the FSR dispatch with Vulkan timestamps every N dispatches and log it. ")
+	TEXT("0 measures once per context, after warm-up. Used by the benchmark suite."),
+	ECVF_RenderThreadSafe);
 #if !UE_BUILD_SHIPPING
 TAutoConsoleVariable<int32> VulkanAuditBarrier(TEXT("r.FidelityFX.FSR.VulkanAuditBarrier"), 0,
 	TEXT("Diagnostic: add an all-writes-to-compute memory dependency immediately before the native FSR dispatch."),
@@ -47,7 +52,42 @@ class FFXVulkanBackend final : public IFFXSharedBackend
 public:
 	using IFFXSharedBackend::ffxCreateContext;
 
+	// The upscaler and frame generation both ask for the backend; it is set up once.
 	bool Init(FString& OutError) override
+	{
+		if (InitState == 0)
+		{
+			InitState = InitOnce(InitError) ? 1 : 2;
+		}
+		OutError = InitError;
+		return InitState == 1;
+	}
+
+	void InstallFrameGeneration() override
+	{
+#if PLATFORM_LINUX
+		if (!FFXVulkanFrameGeneration::IsRequested() || !GDynamicRHI || GDynamicRHI->GetInterfaceType() != ERHIInterfaceType::Vulkan)
+		{
+			return;
+		}
+		FString Error;
+		if (!Init(Error))
+		{
+			UE_LOG(LogFSRVulkan, Error, TEXT("Frame generation is unavailable: %s"), *Error);
+			return;
+		}
+		// kept loaded: the device layer answers which queues it added for frame generation
+		void* Layer = FPlatformProcess::GetDllHandle(*(GetRuntimePath() / TEXT("libffx_fsr4_features.so")));
+		FFXVulkanFrameGeneration::Install(Api, Device, Api.Library, Layer, bMLFeatures);
+#endif
+	}
+
+	void PrepareFrameGeneration(const ffxDispatchDescUpscale& Upscale, const FFXFrameGenerationView& View) override
+	{
+		FFXVulkanFrameGeneration::Prepare(Upscale, View);
+	}
+
+	bool InitOnce(FString& OutError)
 	{
 		IVulkanDynamicRHI& RHI = *GetIVulkanDynamicRHI();
 		const FString Path = GetRuntimePath();
@@ -153,6 +193,7 @@ public:
 			return false;
 		}
 #endif
+		bMLFeatures = bHasFeatures;
 		return Api.Enumerate(&Device, bHasFeatures, OutError);
 	}
 
@@ -244,7 +285,11 @@ public:
 		}
 		// Sample once after the context has warmed up. The pool stays alive until
 		// the context's GPU fences have completed.
-		const bool Sample = Timer->Pool && Timer->Frame++ == 7;
+		// With r.FidelityFX.FSR.DispatchTimerInterval it repeats every N dispatches, once the previous sample was read.
+		const int32 TimerInterval = DispatchTimerInterval.GetValueOnAnyThread();
+		const uint32 TimerFrame = Timer->Frame++;
+		const bool Sample = Timer->Pool && !Timer->Fence
+			&& (TimerFrame == 7 || (TimerInterval > 0 && TimerFrame > 7 && TimerFrame % uint32(TimerInterval) == 0));
 		if (Sample)
 		{
 			ResetTimestamps(Cmd, Timer->Pool, 0, 2);
@@ -334,6 +379,7 @@ public:
 		{
 			return;
 		}
+		FFXVulkanFrameGeneration::Shutdown();
 		ENQUEUE_RENDER_COMMAND(FFXVulkanShutdown)([this](FRHICommandListImmediate& RHICmdList)
 		{
 			RHICmdList.SubmitAndBlockUntilGPUIdle();
@@ -459,6 +505,9 @@ private:
 
 	FFXUpscaleApi Api;
 	VkDeviceContext Device{};
+	int32 InitState = 0;	// 0 not yet, 1 ready, 2 failed
+	FString InitError;
+	bool bMLFeatures = false;
 	FCriticalSection ApiMutex;
 	TMap<ffxContext, FDispatchTimer> Timers;
 	float TimestampPeriod = 0.0f;
@@ -509,6 +558,12 @@ class FFXVulkanBackendModule final : public IFFXSharedBackendModule
 		FPlatformMisc::SetEnvironmentVar(SearchVariable, *SearchPath);
 		FPlatformMisc::SetEnvironmentVar(TEXT("UE_FSR4_VULKAN_LAYER_PROJECT"), FApp::GetProjectName());
 		FPlatformMisc::SetEnvironmentVar(TEXT("UE_FSR4_VULKAN_LAYER"), TEXT("1"));
+		// Frame generation needs queues of its own, which only exist if the device is created with them.
+		if (FFXVulkanFrameGeneration::IsRequested())
+		{
+			FPlatformMisc::SetEnvironmentVar(TEXT("UE_FSR_FRAME_GENERATION_QUEUES"), TEXT("1"));
+			UE_LOG(LogFSRVulkan, Display, TEXT("Frame generation swapchain requested: asking the device layer for three spare compute queues."));
+		}
 		FCoreDelegates::OnPostEngineInit.AddRaw(this, &FFXVulkanBackendModule::RestoreLayerEnvironment);
 #endif
 	}

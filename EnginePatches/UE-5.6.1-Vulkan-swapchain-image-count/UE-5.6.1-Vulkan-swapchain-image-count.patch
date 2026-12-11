@@ -1,0 +1,27 @@
+--- a/Engine/Source/Runtime/VulkanRHI/Private/VulkanViewport.cpp
++++ b/Engine/Source/Runtime/VulkanRHI/Private/VulkanViewport.cpp
+@@ -792,7 +792,23 @@
+ 			checkf(Images.Num() >= NUM_BUFFERS, TEXT("We wanted at least %i images, actual Num: %i"), NUM_BUFFERS, Images.Num());
+ 
+ 			bool bCreateSemaphores = RenderingDoneSemaphores.IsEmpty();
+-			checkf(bCreateSemaphores || RenderingDoneSemaphores.Num() == Images.Num(), TEXT("CreateSwapchain, image count is not expected to change"));
++			// ASSMAN patch (UE-5.6.1-Vulkan-swapchain-image-count): a swapchain recreated with another present mode can
++			// come back with a different number of images (Wayland: IMMEDIATE/MAILBOX and FIFO differ), for example when
++			// VSync is switched while the game runs. Stock code asserts here. One semaphore per image: make them again.
++			if (!bCreateSemaphores && RenderingDoneSemaphores.Num() != Images.Num())
++			{
++				UE_LOG(LogVulkanRHI, Display, TEXT("Swapchain image count changed from %d to %d: recreating the per-image semaphores."),
++					RenderingDoneSemaphores.Num(), Images.Num());
++				for (VulkanRHI::FSemaphore* Semaphore : RenderingDoneSemaphores)
++				{
++					if (Semaphore)
++					{
++						Semaphore->Release();
++					}
++				}
++				RenderingDoneSemaphores.Reset();
++				bCreateSemaphores = true;
++			}
+ 
+ 			BackBufferImages.SetNum(Images.Num());
+ 			RenderingDoneSemaphores.SetNum(Images.Num());

@@ -1,0 +1,246 @@
+From 7e4210191afa08ef586755552e1da146b1c5d606 Mon Sep 17 00:00:00 2001
+From: local <local@localhost>
+Date: Mon, 7 Dec 2026 23:43:06 -0500
+Subject: [PATCH] radv: support fetches from 64-bit integer sampled images
+
+SPV_EXT_shader_image_int64 allows OpTypeImage with a 64-bit integer
+sampled type and Sampled = 1, read with OpImageFetch. spirv_to_nir
+failed on these ("glsl_type_is_texture(type->glsl_image)") because
+there were no 64-bit texture types, and RADV then crashed on the NULL
+shader. RADV also did not expose SAMPLED_IMAGE for R64_UINT/R64_SINT.
+
+- glsl: add i64texture*/u64texture* builtin types and handle INT64 and
+  UINT64 in glsl_texture_type().
+- spirv: keep a 64-bit destination for 64-bit texel results instead of
+  widening a 32-bit result, which dropped the upper 32 bits.
+- radv: lower 64-bit tex results to a 32-bit fetch of the descriptor's
+  (lo, hi, 1, 0) channels (the R64 swizzle from radv_compose_swizzle)
+  packed as (lo | hi << 32, 0, 0, z), z keeping NULL descriptors zero.
+- radv: advertise SAMPLED_IMAGE (no linear filtering, blit or min/max)
+  for VK_FORMAT_R64_UINT and VK_FORMAT_R64_SINT.
+
+Tested on RX 9070 XT (GFX1201): an 8x8 R64_UINT image with distinct
+upper/lower halves reads back bit-exact through OpImageFetch.
+
+Not included: radv_shader_spirv_to_nir() still does not handle a NULL
+result from spirv_to_nir (every caller assumes success).
+
+Generated-by: LLM
+---
+ src/amd/vulkan/radv_formats.c     | 17 ++++++++++---
+ src/amd/vulkan/radv_shader.c      | 28 ++++++++++++++++++++++
+ src/compiler/builtin_types.py     | 24 +++++++++++++++++++
+ src/compiler/glsl_types.c         | 40 +++++++++++++++++++++++++++++++
+ src/compiler/spirv/spirv_to_nir.c | 11 ++++++---
+ 5 files changed, 114 insertions(+), 6 deletions(-)
+
+diff --git a/src/amd/vulkan/radv_formats.c b/src/amd/vulkan/radv_formats.c
+index 81d430a..ac99690 100644
+--- a/src/amd/vulkan/radv_formats.c
++++ b/src/amd/vulkan/radv_formats.c
+@@ -83,8 +83,15 @@ radv_is_sampler_format_supported(const struct radv_physical_device *pdev, VkForm
+ {
+    const struct util_format_description *desc = radv_format_description(format);
+    uint32_t num_format;
+-   if (format == VK_FORMAT_UNDEFINED || format == VK_FORMAT_R64_UINT || format == VK_FORMAT_R64_SINT)
++   if (format == VK_FORMAT_UNDEFINED)
+       return false;
++   /* 64-bit integer texels are fetched as two 32-bit channels (see radv_compose_swizzle and the 64-bit tex
++    * lowering in radv_shader.c): no filtering, fetch-only sampling.
++    */
++   if (format == VK_FORMAT_R64_UINT || format == VK_FORMAT_R64_SINT) {
++      *linear_sampling = false;
++      return true;
++   }
+    num_format = radv_translate_tex_numformat(desc, vk_format_get_first_non_void_channel(format));
+ 
+    if (num_format == V_008F14_IMG_NUM_FORMAT_USCALED || num_format == V_008F14_IMG_NUM_FORMAT_SSCALED)
+@@ -436,11 +443,15 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
+             tiled |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+          }
+ 
+-         /* Don't support blitting/minmax for 96-bit formats. */
+-         if (vk_format_is_96bit(format)) {
++         /* Don't support blitting/minmax for 96-bit formats or 64-bit integer formats. */
++         if (vk_format_is_96bit(format) || format == VK_FORMAT_R64_UINT || format == VK_FORMAT_R64_SINT) {
+             linear &= ~VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
+             linear &= ~VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
+          }
++         if (format == VK_FORMAT_R64_UINT || format == VK_FORMAT_R64_SINT) {
++            tiled &= ~VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
++            tiled &= ~VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
++         }
+       }
+       if (radv_is_colorbuffer_format_supported(pdev, format) && desc->channel[0].size != 64) {
+          linear |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index 25436f1..f7eda18 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -475,6 +475,33 @@ ycbcr_conversion_lookup(const void *data, uint32_t set, uint32_t binding, uint32
+    }
+ }
+ 
++/* 64-bit integer texels (VK_FORMAT_R64_UINT/SINT sampled images, SPV_EXT_shader_image_int64). The descriptor
++ * addresses the texel as two 32-bit channels with an XY10 swizzle (radv_compose_swizzle), so fetch 32 bits per
++ * channel and pack: (lo | hi << 32, 0, 0, z). z is 1 for a real descriptor and 0 for a NULL one, which must read
++ * as all zeroes.
++ */
++static bool
++radv_lower_tex_64bit(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
++{
++   if (tex->def.bit_size != 64 || nir_tex_instr_is_query(tex))
++      return false;
++
++   b->cursor = nir_after_instr(&tex->instr);
++   const unsigned num_components = tex->def.num_components;
++   tex->dest_type = nir_alu_type_get_base_type(tex->dest_type) | 32;
++   tex->def.bit_size = 32;
++   tex->def.num_components = 4;
++
++   nir_def *texel = &tex->def;
++   nir_def *value = nir_pack_64_2x32_split(b, nir_channel(b, texel, 0), nir_channel(b, texel, 1));
++   nir_def *zero = nir_imm_int64(b, 0);
++   nir_def *alpha = nir_u2u64(b, nir_channel(b, texel, 2));
++   nir_def *channels[4] = {value, zero, zero, alpha};
++   nir_def *result = nir_vec(b, channels, num_components);
++   nir_def_rewrite_uses_after(&tex->def, result);
++   return true;
++}
++
+ nir_shader *
+ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct radv_shader_stage *stage,
+                          const struct radv_spirv_to_nir_options *options, bool is_internal)
+@@ -746,6 +773,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct
+    };
+ 
+    NIR_PASS(_, nir, nir_lower_tex, &tex_options);
++   NIR_PASS(_, nir, nir_shader_tex_pass, radv_lower_tex_64bit, nir_metadata_control_flow, NULL);
+ 
+    static const nir_lower_image_options image_options = {
+       .lower_cube_size = true,
+diff --git a/src/compiler/builtin_types.py b/src/compiler/builtin_types.py
+index d11e7aa..0c42c66 100644
+--- a/src/compiler/builtin_types.py
++++ b/src/compiler/builtin_types.py
+@@ -256,6 +256,30 @@ sampler_type("u16image2DArray",   "GL_UNSIGNED_INT_IMAGE_2D_ARRAY",
+ sampler_type("u16imageCubeArray", "GL_UNSIGNED_INT_IMAGE_CUBE_MAP_ARRAY",       "GLSL_TYPE_IMAGE", "GLSL_SAMPLER_DIM_CUBE",   0, 1, "GLSL_TYPE_UINT16")
+ sampler_type("u16image2DMS",      "GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE",       "GLSL_TYPE_IMAGE", "GLSL_SAMPLER_DIM_MS",     0, 0, "GLSL_TYPE_UINT16")
+ sampler_type("u16image2DMSArray", "GL_UNSIGNED_INT_IMAGE_2D_MULTISAMPLE_ARRAY", "GLSL_TYPE_IMAGE", "GLSL_SAMPLER_DIM_MS",     0, 1, "GLSL_TYPE_UINT16")
++# 64-bit integer textures (SPV_EXT_shader_image_int64 sampled images); GL enums as for the 64-bit images
++sampler_type("i64texture1D",      "GL_INT_SAMPLER_1D",                        "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_1D", 0, 0, "GLSL_TYPE_INT64")
++sampler_type("i64texture2D",      "GL_INT_SAMPLER_2D",                        "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_2D", 0, 0, "GLSL_TYPE_INT64")
++sampler_type("i64texture3D",      "GL_INT_SAMPLER_3D",                        "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_3D", 0, 0, "GLSL_TYPE_INT64")
++sampler_type("i64textureCube",    "GL_INT_SAMPLER_CUBE",                      "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_CUBE", 0, 0, "GLSL_TYPE_INT64")
++sampler_type("i64texture1DArray", "GL_INT_SAMPLER_1D_ARRAY",                  "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_1D", 0, 1, "GLSL_TYPE_INT64")
++sampler_type("i64texture2DArray", "GL_INT_SAMPLER_2D_ARRAY",                  "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_2D", 0, 1, "GLSL_TYPE_INT64")
++sampler_type("i64textureCubeArray","GL_INT_SAMPLER_CUBE_MAP_ARRAY",            "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_CUBE", 0, 1, "GLSL_TYPE_INT64")
++sampler_type("i64texture2DRect",  "GL_INT_SAMPLER_2D_RECT",                   "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_RECT", 0, 0, "GLSL_TYPE_INT64")
++sampler_type("i64textureBuffer",  "GL_INT_SAMPLER_BUFFER",                    "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_BUF", 0, 0, "GLSL_TYPE_INT64")
++sampler_type("i64texture2DMS",    "GL_INT_SAMPLER_2D_MULTISAMPLE",            "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_MS", 0, 0, "GLSL_TYPE_INT64")
++sampler_type("i64texture2DMSArray","GL_INT_SAMPLER_2D_MULTISAMPLE_ARRAY",      "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_MS", 0, 1, "GLSL_TYPE_INT64")
++sampler_type("u64texture1D",      "GL_UNSIGNED_INT_SAMPLER_1D",               "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_1D", 0, 0, "GLSL_TYPE_UINT64")
++sampler_type("u64texture2D",      "GL_UNSIGNED_INT_SAMPLER_2D",               "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_2D", 0, 0, "GLSL_TYPE_UINT64")
++sampler_type("u64texture3D",      "GL_UNSIGNED_INT_SAMPLER_3D",               "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_3D", 0, 0, "GLSL_TYPE_UINT64")
++sampler_type("u64textureCube",    "GL_UNSIGNED_INT_SAMPLER_CUBE",             "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_CUBE", 0, 0, "GLSL_TYPE_UINT64")
++sampler_type("u64texture1DArray", "GL_UNSIGNED_INT_SAMPLER_1D_ARRAY",         "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_1D", 0, 1, "GLSL_TYPE_UINT64")
++sampler_type("u64texture2DArray", "GL_UNSIGNED_INT_SAMPLER_2D_ARRAY",         "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_2D", 0, 1, "GLSL_TYPE_UINT64")
++sampler_type("u64textureCubeArray","GL_UNSIGNED_INT_SAMPLER_CUBE_MAP_ARRAY",   "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_CUBE", 0, 1, "GLSL_TYPE_UINT64")
++sampler_type("u64texture2DRect",  "GL_UNSIGNED_INT_SAMPLER_2D_RECT",          "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_RECT", 0, 0, "GLSL_TYPE_UINT64")
++sampler_type("u64textureBuffer",  "GL_UNSIGNED_INT_SAMPLER_BUFFER",           "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_BUF", 0, 0, "GLSL_TYPE_UINT64")
++sampler_type("u64texture2DMS",    "GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE",   "GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_MS", 0, 0, "GLSL_TYPE_UINT64")
++sampler_type("u64texture2DMSArray","GL_UNSIGNED_INT_SAMPLER_2D_MULTISAMPLE_ARRAY","GLSL_TYPE_TEXTURE", "GLSL_SAMPLER_DIM_MS", 0, 1, "GLSL_TYPE_UINT64")
++
+ sampler_type("i64image1D",        "GL_INT_IMAGE_1D",                          "GLSL_TYPE_IMAGE", "GLSL_SAMPLER_DIM_1D",     0, 0, "GLSL_TYPE_INT64")
+ sampler_type("i64image2D",        "GL_INT_IMAGE_2D",                          "GLSL_TYPE_IMAGE", "GLSL_SAMPLER_DIM_2D",     0, 0, "GLSL_TYPE_INT64")
+ sampler_type("i64image3D",        "GL_INT_IMAGE_3D",                          "GLSL_TYPE_IMAGE", "GLSL_SAMPLER_DIM_3D",     0, 0, "GLSL_TYPE_INT64")
+diff --git a/src/compiler/glsl_types.c b/src/compiler/glsl_types.c
+index 5f7fc58..be4c09e 100644
+--- a/src/compiler/glsl_types.c
++++ b/src/compiler/glsl_types.c
+@@ -1109,6 +1109,46 @@ glsl_texture_type(enum glsl_sampler_dim dim, bool array, enum glsl_base_type typ
+          return &glsl_type_builtin_error;
+       }
+       break;
++   case GLSL_TYPE_INT64:
++      switch (dim) {
++      case GLSL_SAMPLER_DIM_1D:
++         return (array ? &glsl_type_builtin_i64texture1DArray : &glsl_type_builtin_i64texture1D);
++      case GLSL_SAMPLER_DIM_2D:
++         return (array ? &glsl_type_builtin_i64texture2DArray : &glsl_type_builtin_i64texture2D);
++      case GLSL_SAMPLER_DIM_3D:
++         return (array ? &glsl_type_builtin_error : &glsl_type_builtin_i64texture3D);
++      case GLSL_SAMPLER_DIM_CUBE:
++         return (array ? &glsl_type_builtin_i64textureCubeArray : &glsl_type_builtin_i64textureCube);
++      case GLSL_SAMPLER_DIM_RECT:
++         return (array ? &glsl_type_builtin_error : &glsl_type_builtin_i64texture2DRect);
++      case GLSL_SAMPLER_DIM_BUF:
++         return (array ? &glsl_type_builtin_error : &glsl_type_builtin_i64textureBuffer);
++      case GLSL_SAMPLER_DIM_MS:
++         return (array ? &glsl_type_builtin_i64texture2DMSArray : &glsl_type_builtin_i64texture2DMS);
++      default:
++         return &glsl_type_builtin_error;
++      }
++      break;
++   case GLSL_TYPE_UINT64:
++      switch (dim) {
++      case GLSL_SAMPLER_DIM_1D:
++         return (array ? &glsl_type_builtin_u64texture1DArray : &glsl_type_builtin_u64texture1D);
++      case GLSL_SAMPLER_DIM_2D:
++         return (array ? &glsl_type_builtin_u64texture2DArray : &glsl_type_builtin_u64texture2D);
++      case GLSL_SAMPLER_DIM_3D:
++         return (array ? &glsl_type_builtin_error : &glsl_type_builtin_u64texture3D);
++      case GLSL_SAMPLER_DIM_CUBE:
++         return (array ? &glsl_type_builtin_u64textureCubeArray : &glsl_type_builtin_u64textureCube);
++      case GLSL_SAMPLER_DIM_RECT:
++         return (array ? &glsl_type_builtin_error : &glsl_type_builtin_u64texture2DRect);
++      case GLSL_SAMPLER_DIM_BUF:
++         return (array ? &glsl_type_builtin_error : &glsl_type_builtin_u64textureBuffer);
++      case GLSL_SAMPLER_DIM_MS:
++         return (array ? &glsl_type_builtin_u64texture2DMSArray : &glsl_type_builtin_u64texture2DMS);
++      default:
++         return &glsl_type_builtin_error;
++      }
++      break;
+    case GLSL_TYPE_VOID:
+       switch (dim) {
+       case GLSL_SAMPLER_DIM_1D:
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+index 23fa64b..07d6bd0 100644
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -3585,15 +3585,20 @@ vtn_handle_texture(struct vtn_builder *b, SpvOp opcode,
+     * type to 32b, and then insert the appropriate conversion.  Drivers that
+     * support 16b dest should be using nir_opt_16bit_tex_image to fold the
+     * conversion back into the tex instruction.
++    *
++    * 64-bit integer texels (SPV_EXT_shader_image_int64 sampled images) keep
++    * their 64-bit destination: widening a 32-bit result would lose the upper
++    * half. Drivers that expose 64-bit sampled formats lower these.
+     */
+-   if (dest_bitsize != 32) {
++   const bool dest_is_64bit = dest_bitsize == 64;
++   if (dest_bitsize != 32 && !dest_is_64bit) {
+       instr->dest_type = nir_alu_type_get_base_type(dest_type) | 32;
+    } else {
+       instr->dest_type = dest_type;
+    }
+ 
+    nir_def_init(&instr->instr, &instr->def,
+-                nir_tex_instr_dest_size(instr), 32);
++                nir_tex_instr_dest_size(instr), dest_is_64bit ? 64 : 32);
+ 
+    vtn_assert(glsl_get_vector_elements(ret_type->type) ==
+               nir_tex_instr_result_size(instr));
+@@ -3631,7 +3636,7 @@ vtn_handle_texture(struct vtn_builder *b, SpvOp opcode,
+    nir_builder_instr_insert(&b->nb, &instr->instr);
+ 
+    nir_def *def = &instr->def;
+-   if (dest_bitsize != 32) {
++   if (dest_bitsize != 32 && !dest_is_64bit) {
+       def = nir_type_convert(&b->nb, def, instr->dest_type, dest_type,
+                              nir_rounding_mode_undef);
+    }
+-- 
+2.56.1
+

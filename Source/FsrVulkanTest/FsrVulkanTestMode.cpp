@@ -1,4 +1,5 @@
 #include "FsrVulkanTestMode.h"
+#include "VulkanSecondaryStateRepro.h"
 #include "Camera/CameraActor.h"
 #include "Camera/PlayerCameraManager.h"
 #include "Components/DirectionalLightComponent.h"
@@ -49,6 +50,11 @@ AStaticMeshActor* AFsrVulkanTestMode::AddMesh(UStaticMesh* Mesh, FVector Locatio
 void AFsrVulkanTestMode::StartPlay()
 {
 	Super::StartPlay();
+	if (FParse::Param(FCommandLine::Get(), TEXT("VulkanSecondaryStateRepro")))
+	{
+		RunVulkanSecondaryStateRepro();
+		return;
+	}
 	AddMesh(Cube, {0, 0, -20}, {12, 12, 0.3});
 	for (int32 Index = -7; Index <= 7; ++Index)
 	{

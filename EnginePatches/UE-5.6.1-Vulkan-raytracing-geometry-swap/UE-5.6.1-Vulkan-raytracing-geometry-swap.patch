@@ -1,0 +1,83 @@
+--- a/Engine/Source/Runtime/VulkanRHI/Private/VulkanRayTracing.cpp
++++ b/Engine/Source/Runtime/VulkanRHI/Private/VulkanRayTracing.cpp
+@@ -364,8 +364,12 @@
+ 	uint64 VertexBuffer = 0;
+ };
+ 
+-FVulkanRayTracingGeometry::FVulkanRayTracingGeometry(ENoInit)
+-{}
++FVulkanRayTracingGeometry::FVulkanRayTracingGeometry(ENoInit, FVulkanDevice* InDevice)
++	: Device(InDevice)
++{
++	check(Device);
++	INC_DWORD_STAT(STAT_VulkanRayTracingAllocatedBLAS);
++}
+ 
+ FVulkanRayTracingGeometry::FVulkanRayTracingGeometry(FRHICommandListBase& RHICmdList, const FRayTracingGeometryInitializer& InInitializer, FVulkanDevice* InDevice)
+ 	: FRHIRayTracingGeometry(InInitializer), Device(InDevice)
+@@ -439,9 +443,9 @@
+ 	ReleaseBindlessHandles();
+ 
+ 	DEC_DWORD_STAT(STAT_VulkanRayTracingAllocatedBLAS);
+-	DEC_DWORD_STAT_BY(STAT_VulkanRayTracingTrianglesBLAS, Initializer.TotalPrimitiveCount);
+ 	if (Handle != VK_NULL_HANDLE)
+ 	{
++		DEC_DWORD_STAT_BY(STAT_VulkanRayTracingTrianglesBLAS, Initializer.TotalPrimitiveCount);
+ 		DEC_MEMORY_STAT_BY(STAT_VulkanRayTracingUsedVideoMemory, AccelerationStructureBuffer->GetSize());
+ 		DEC_MEMORY_STAT_BY(STAT_VulkanRayTracingBLASMemory, AccelerationStructureBuffer->GetSize());
+ 
+@@ -463,15 +467,20 @@
+ 
+ void FVulkanRayTracingGeometry::Swap(FVulkanRayTracingGeometry& Other)
+ {
++	check(Device == Other.Device);
++	RemoveCompactionRequest();
++	Other.RemoveCompactionRequest();
++
++	// The object that receives an acceleration structure also owns its backing
++	// buffer and shader descriptors until deferred deletion.
+ 	::Swap(Handle, Other.Handle);
+ 	::Swap(Address, Other.Address);
+ 	::Swap(AccelerationStructureCompactedSize, Other.AccelerationStructureCompactedSize);
+-
+-	AccelerationStructureBuffer = Other.AccelerationStructureBuffer;
+-
+-	Initializer = Other.Initializer;
+-
+-	// TODO: Update HitGroup Parameters
++	::Swap(AccelerationStructureBuffer, Other.AccelerationStructureBuffer);
++	::Swap(Initializer, Other.Initializer);
++	::Swap(HitGroupSystemParameters, Other.HitGroupSystemParameters);
++	::Swap(HitGroupSystemVertexViews, Other.HitGroupSystemVertexViews);
++	::Swap(HitGroupSystemIndexView, Other.HitGroupSystemIndexView);
+ }
+ 
+ void FVulkanRayTracingGeometry::RemoveCompactionRequest()
+--- a/Engine/Source/Runtime/VulkanRHI/Private/VulkanRayTracing.h
++++ b/Engine/Source/Runtime/VulkanRHI/Private/VulkanRayTracing.h
+@@ -176,7 +176,7 @@
+ public:
+ 	static constexpr uint32 IndicesPerPrimitive = 3; // Only triangle meshes are supported
+ 
+-	FVulkanRayTracingGeometry(ENoInit);
++	FVulkanRayTracingGeometry(ENoInit, FVulkanDevice* InDevice);
+ 	FVulkanRayTracingGeometry(FRHICommandListBase& RHICmdList, const FRayTracingGeometryInitializer& Initializer, FVulkanDevice* InDevice);
+ 	~FVulkanRayTracingGeometry();
+ 
+@@ -364,4 +364,3 @@
+ 
+ 	FVulkanRayTracingCompactedSizeQueryPool* QueryPool = nullptr;
+ };
+-
+--- a/Engine/Source/Runtime/VulkanRHI/Private/VulkanRHI.cpp
++++ b/Engine/Source/Runtime/VulkanRHI/Private/VulkanRHI.cpp
+@@ -2374,8 +2374,7 @@
+ 
+ 						if (!Src)
+ 						{
+-							TRefCountPtr<FVulkanRayTracingGeometry> DeletionProxy = new FVulkanRayTracingGeometry(NoInit);
+-							Dst->RemoveCompactionRequest();
++							TRefCountPtr<FVulkanRayTracingGeometry> DeletionProxy = new FVulkanRayTracingGeometry(NoInit, Dst->Device);
+ 							Dst->Swap(*DeletionProxy);
+ 						}
+ 						else
